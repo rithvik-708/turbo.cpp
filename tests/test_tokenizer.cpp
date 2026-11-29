@@ -4,6 +4,8 @@
 #include <vector>
 #include <string>
 #include <fstream>
+#include <algorithm>
+#include <cstdio>
 
 TEST(TokenizerTest, BasicBPEEncodeDecode) {
     using namespace turbo;
@@ -134,4 +136,149 @@ TEST(TokenizerTest, BPE_HelloWorld_Merge) {
     for (size_t i = 0; i < tokens.size(); ++i) {
         EXPECT_EQ(tokens[i], expected_ids[i]);
     }
+}
+
+// ===========================================================================
+// Byte-level BPE (Llama-3 / GPT-2 style: Ġ for space, merges by rank)
+// ===========================================================================
+namespace {
+
+// GPT-2 byte -> unicode mapping (reference re-implementation for the test)
+std::string byte_to_unicode(unsigned char b) {
+    auto enc = [](uint32_t cp) {
+        std::string r;
+        if (cp < 0x80) r += static_cast<char>(cp);
+        else { r += static_cast<char>(0xC0 | (cp >> 6)); r += static_cast<char>(0x80 | (cp & 0x3F)); }
+        return r;
+    };
+    int n = 0;
+    for (int x = 0; x < 256; ++x) {
+        const bool printable = (x >= '!' && x <= '~') || (x >= 0xA1 && x <= 0xAC) || (x >= 0xAE && x <= 0xFF);
+        const uint32_t cp = printable ? x : 256 + n++;
+        if (x == b) return enc(cp);
+    }
+    return "";
+}
+
+struct BpeFixture {
+    std::vector<std::string> vocab;
+    std::vector<std::string> merges;
+    std::vector<int32_t> types;
+    int id(const std::string& s) const {
+        for (size_t i = 0; i < vocab.size(); ++i) if (vocab[i] == s) return static_cast<int>(i);
+        return -1;
+    }
+};
+
+BpeFixture make_bpe() {
+    BpeFixture f;
+    for (int b = 0; b < 256; ++b) f.vocab.push_back(byte_to_unicode(static_cast<unsigned char>(b)));
+    const std::string G = "\xC4\xA0"; // Ġ (byte-encoded space)
+    // merges in priority order
+    const std::vector<std::pair<std::string, std::string>> m = {
+        {"h", "e"}, {"l", "l"}, {"he", "ll"}, {"hell", "o"},
+        {G, "w"}, {"o", "r"}, {G + "w", "or"}, {"l", "d"}, {G + "wor", "ld"},
+        {"t", "'"},            // would only fire if pre-tokenization were missing
+        {"'", "s"}, {G, "1"},  // " 1" must not merge under the llama3 pre-tokenizer
+    };
+    for (auto& [a, b] : m) {
+        f.merges.push_back(a + " " + b);
+        f.vocab.push_back(a + b);
+    }
+    f.types.assign(f.vocab.size(), 1);
+    f.vocab.push_back("<|begin_of_text|>"); f.types.push_back(3);
+    f.vocab.push_back("<|eot_id|>");        f.types.push_back(3);
+    return f;
+}
+
+} // namespace
+
+TEST(TokenizerTest, Llama3BpeMergesAndRoundTrip) {
+    using namespace turbo;
+    BpeFixture f = make_bpe();
+    const int bos = f.id("<|begin_of_text|>"), eot = f.id("<|eot_id|>");
+    Tokenizer tok(f.vocab, {}, f.merges, f.types, "gpt2", bos, eot, -1, false, "llama-bpe");
+
+    auto ids = tok.encode("hello world", true);
+    ASSERT_EQ(ids.size(), 3u);
+    EXPECT_EQ(ids[0], bos);
+    EXPECT_EQ(ids[1], f.id("hello"));
+    EXPECT_EQ(ids[2], f.id("\xC4\xA0world"));
+    EXPECT_EQ(tok.decode(ids), "hello world"); // BOS skipped
+
+    // Pre-tokenization: "it's" -> "it" | "'s"; " 12" -> " " | "12"
+    ids = tok.encode("it's 12", false);
+    for (int id : ids) {
+        EXPECT_NE(id, f.id("t'"));
+        EXPECT_NE(id, f.id("\xC4\xA0" "1"));
+    }
+    EXPECT_NE(std::find(ids.begin(), ids.end(), f.id("'s")), ids.end());
+    EXPECT_EQ(tok.decode(ids), "it's 12");
+
+    // UTF-8 + emoji + whitespace runs survive a round trip byte-exactly.
+    const std::string tricky = "caf\xC3\xA9 \xF0\x9F\x9A\x80\n\n   x\ty  ";
+    EXPECT_EQ(tok.decode(tok.encode(tricky, false)), tricky);
+}
+
+TEST(TokenizerTest, ControlTokensParsedAndHidden) {
+    using namespace turbo;
+    BpeFixture f = make_bpe();
+    const int bos = f.id("<|begin_of_text|>"), eot = f.id("<|eot_id|>");
+    Tokenizer tok(f.vocab, {}, f.merges, f.types, "gpt2", bos, eot, -1, false, "llama-bpe");
+
+    auto ids = tok.encode("hello<|eot_id|> world", false);
+    ASSERT_EQ(ids.size(), 3u);
+    EXPECT_EQ(ids[0], f.id("hello"));
+    EXPECT_EQ(ids[1], eot);
+    EXPECT_EQ(ids[2], f.id("\xC4\xA0world"));
+    EXPECT_TRUE(tok.is_control(eot));
+    EXPECT_EQ(tok.decode(ids), "hello world");            // skip_special
+    EXPECT_EQ(tok.decode(ids, false), "hello<|eot_id|> world");
+    EXPECT_EQ(tok.token_to_bytes(eot), "");
+    // parse_special = false treats the marker as plain text
+    auto plain = tok.encode("<|eot_id|>", false, false);
+    EXPECT_GT(plain.size(), 1u);
+    EXPECT_EQ(tok.decode(plain), "<|eot_id|>");
+}
+
+// ===========================================================================
+// SentencePiece (Llama-2 / TinyLlama style: U+2581, scores, byte fallback)
+// ===========================================================================
+TEST(TokenizerTest, SentencePieceSpacePrefixAndByteFallback) {
+    using namespace turbo;
+    std::vector<std::string> vocab = {"<unk>", "<s>", "</s>"};
+    std::vector<float> scores = {0, 0, 0};
+    std::vector<int32_t> types = {2, 3, 3};
+    for (int b = 0; b < 256; ++b) {
+        char buf[8];
+        std::snprintf(buf, sizeof(buf), "<0x%02X>", b);
+        vocab.push_back(buf); scores.push_back(0); types.push_back(6);
+    }
+    const std::string S = "\xE2\x96\x81"; // ▁
+    for (auto& p : std::vector<std::pair<std::string, float>>{
+             {S, -1}, {"h", -2}, {"e", -2}, {"l", -2}, {"o", -2}, {S + "h", -1.5f}, {"el", -1.2f},
+             {"ll", -1.0f}, {"llo", -0.8f}, {S + "he", -0.7f}, {S + "hello", -0.1f}}) {
+        vocab.push_back(p.first); scores.push_back(p.second); types.push_back(1);
+    }
+    auto id = [&](const std::string& s) {
+        return static_cast<int>(std::find(vocab.begin(), vocab.end(), s) - vocab.begin());
+    };
+    Tokenizer tok(vocab, scores, {}, types, "llama", 1, 2, 0, /*add_space_prefix=*/true);
+
+    auto ids = tok.encode("hello \xC3\xA9", true);
+    // <s> ▁hello ▁ <0xC3> <0xA9>
+    std::vector<int> expected = {1, id(S + "hello"), id(S), id("<0xC3>"), id("<0xA9>")};
+    EXPECT_EQ(ids, expected);
+    EXPECT_EQ(tok.decode(ids), "hello \xC3\xA9"); // leading prefix space removed
+    EXPECT_EQ(tok.token_to_bytes(id("<0xC3>")), std::string("\xC3"));
+}
+
+TEST(TokenizerTest, Utf8StreamBufferHoldsPartialSequences) {
+    using namespace turbo;
+    Utf8StreamBuffer buf;
+    EXPECT_EQ(buf.push("a\xF0\x9F"), "a");
+    EXPECT_EQ(buf.push("\x9A"), "");
+    EXPECT_EQ(buf.push("\x80!"), "\xF0\x9F\x9A\x80!");
+    EXPECT_EQ(buf.push("\xC3"), "");
+    EXPECT_EQ(buf.flush(), "\xC3");
 }

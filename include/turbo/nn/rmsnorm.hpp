@@ -9,8 +9,8 @@ namespace nn {
 class RMSNorm : public Layer {
 private:
     Tensor weight;
-    float epsilon;
-    size_t hidden_size;
+    float epsilon = 1e-5f;
+    size_t hidden_size = 0;
 
 public:
     // Default constructor
@@ -27,6 +27,7 @@ public:
 
     // Getter for weight initialization/loading
     Tensor& get_weight() { return weight; }
+    float get_epsilon() const { return epsilon; }
 };
 
 } // namespace nn

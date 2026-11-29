@@ -4,34 +4,37 @@
 #include "ffn.hpp"
 #include "layer.hpp"
 #include "rmsnorm.hpp"
+#include <memory>
 
 namespace turbo {
 class KVCache;
 class GGUFLoader;
 namespace nn {
 
+// Pre-norm LLaMA decoder block:
+//   h   = x + Attention(RMSNorm(x))
+//   out = h + FFN(RMSNorm(h))
 class TransformerBlock : public Layer {
 private:
   RMSNorm attention_norm;
   MultiHeadAttention attention;
-
   RMSNorm ffn_norm;
   FeedForward ffn;
 
 public:
-  // Zero copy constructor from GGUF loader
+  // Zero-copy constructor from GGUF tensors "blk.<layer_idx>.*"
   TransformerBlock(GGUFLoader &loader, int layer_idx, size_t embed_dim,
                    size_t num_heads, size_t num_kv_heads,
-                   size_t max_seq_len = 4096, float theta_base = 10000.0f);
+                   std::shared_ptr<const RoPE> rope, float rms_eps = 1e-5f,
+                   size_t head_dim = 0);
 
+  // Legacy constructor (zero-initialised weights)
   TransformerBlock(size_t embed_dim, size_t num_heads, size_t num_kv_heads,
-                   size_t intermediate_size, size_t max_seq_len = 4096, float theta_base = 10000.0f);
+                   size_t intermediate_size, size_t max_seq_len = 4096,
+                   float theta_base = 10000.0f);
 
-  // Forward pass requires position offset for RoPE tracking
   Tensor forward(const Tensor &input, size_t position_offset,
                  KVCache *kv_cache = nullptr, int layer_idx = -1);
-
-  // Fallback for standard Layer interface
   Tensor forward(const Tensor &input) override;
 };
 

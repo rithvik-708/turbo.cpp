@@ -8,8 +8,8 @@ namespace nn {
 class Embedding : public Layer {
 private:
   Tensor weight;
-  size_t num_embeddings; // Vocabulary size
-  size_t embedding_dim;  // Vector dimension
+  size_t num_embeddings = 0; // Vocabulary size
+  size_t embedding_dim = 0;  // Vector dimension
 
 public:
   // Default constructor
@@ -23,6 +23,11 @@ public:
   // forward pass takes a 1D tensor of Token IDs
   Tensor forward(const Tensor &input_ids) override;
 
+  // Dequantize the embedding vector of one token into `out[embedding_dim]`.
+  void lookup_row(size_t token_id, float *out) const;
+
+  size_t vocab_size() const { return num_embeddings; }
+  size_t dim() const { return embedding_dim; }
   Tensor &get_weight() { return weight; }
 };
 

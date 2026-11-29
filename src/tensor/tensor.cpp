@@ -1,7 +1,9 @@
-#include "../../include/turbo/tensor/tensor.hpp"
+#include "turbo/tensor/tensor.hpp"
 #include "quant_math.hpp"
+#include "turbo/core/profiler.hpp"
 #include <algorithm>
 #include <cstddef>
+#include <cstdlib>
 #include <cstring>
 #include <immintrin.h>
 #include <iostream>
@@ -11,14 +13,15 @@
 
 using namespace std;
 
-// --- Private Helpers ---
+// ===========================================================================
+// Private helpers
+// ===========================================================================
 
 vector<size_t> Tensor::compute_strides(const vector<size_t> &shape) {
   size_t rank = shape.size();
   vector<size_t> strides(rank);
   if (rank == 0)
     return strides;
-
   strides[rank - 1] = 1;
   for (size_t i = rank - 1; i > 0; i--) {
     strides[i - 1] = strides[i] * shape[i];
@@ -28,20 +31,15 @@ vector<size_t> Tensor::compute_strides(const vector<size_t> &shape) {
 
 vector<size_t> Tensor::compute_broadcast_shape(const vector<size_t> &s1,
                                                const vector<size_t> &s2) {
-  vector<size_t> result;
-  int i = s1.size() - 1;
-  int j = s2.size() - 1;
-
-  while (i >= 0 || j >= 0) {
-    size_t dim1 = (i >= 0) ? s1[i] : 1;
-    size_t dim2 = (j >= 0) ? s2[j] : 1;
-
-    if (dim1 != dim2 && dim1 != 1 && dim2 != 1) {
+  size_t rank = std::max(s1.size(), s2.size());
+  vector<size_t> result(rank);
+  for (size_t k = 0; k < rank; ++k) {
+    size_t d1 = k < s1.size() ? s1[s1.size() - 1 - k] : 1;
+    size_t d2 = k < s2.size() ? s2[s2.size() - 1 - k] : 1;
+    if (d1 != d2 && d1 != 1 && d2 != 1) {
       throw std::invalid_argument("Shapes are not broadcastable.");
     }
-    result.insert(result.begin(), std::max(dim1, dim2));
-    i--;
-    j--;
+    result[rank - 1 - k] = std::max(d1, d2);
   }
   return result;
 }
@@ -49,14 +47,57 @@ vector<size_t> Tensor::compute_broadcast_shape(const vector<size_t> &s1,
 vector<size_t> Tensor::unravel_index(size_t flat_index,
                                      const vector<size_t> &shape) {
   vector<size_t> indices(shape.size());
-  for (int i = shape.size() - 1; i >= 0; --i) {
+  for (int i = static_cast<int>(shape.size()) - 1; i >= 0; --i) {
     indices[i] = flat_index % shape[i];
     flat_index /= shape[i];
   }
   return indices;
 }
 
-// --- Constructors ---
+namespace {
+
+// Odometer over a logical shape that tracks the physical element offset of up
+// to three tensors simultaneously (no per-element heap allocation).
+template <size_t NT> struct StridedWalker {
+  const vector<size_t> &shape;
+  const vector<size_t> *strides[NT];
+  vector<size_t> idx;
+  size_t off[NT];
+
+  StridedWalker(const vector<size_t> &shp, const vector<size_t> *const (&str)[NT],
+                const size_t (&base)[NT])
+      : shape(shp), idx(shp.size(), 0) {
+    for (size_t t = 0; t < NT; ++t) {
+      strides[t] = str[t];
+      off[t] = base[t];
+    }
+  }
+
+  void next() {
+    for (int d = static_cast<int>(shape.size()) - 1; d >= 0; --d) {
+      if (++idx[d] < shape[d]) {
+        for (size_t t = 0; t < NT; ++t) off[t] += (*strides[t])[d];
+        return;
+      }
+      for (size_t t = 0; t < NT; ++t) off[t] -= (*strides[t])[d] * (shape[d] - 1);
+      idx[d] = 0;
+    }
+  }
+};
+
+bool ref_dot_enabled() {
+  static const bool enabled = [] {
+    const char *e = std::getenv("TURBO_REF_DOT");
+    return e != nullptr && e[0] != '\0' && e[0] != '0';
+  }();
+  return enabled;
+}
+
+} // namespace
+
+// ===========================================================================
+// Constructors
+// ===========================================================================
 
 Tensor::Tensor()
     : storage(std::make_shared<Storage>()), offset(0), shape({}), strides({}) {}
@@ -73,28 +114,28 @@ Tensor::Tensor(shared_ptr<Storage> st, size_t off, vector<size_t> s,
       strides(std::move(str)) {}
 
 Tensor::Tensor(const std::vector<size_t> &s, DataType dtype, void *external_ptr)
-    : shape(s), offset(0), dtype_(dtype) {
-  strides = compute_strides(shape);
+    : Tensor(s, compute_strides(s), dtype, external_ptr) {}
 
-  // Calculate total logical elements
+Tensor::Tensor(const std::vector<size_t> &s, const std::vector<size_t> &str,
+               DataType dtype, void *external_ptr)
+    : offset(0), shape(s), strides(str), dtype_(dtype) {
+  if (shape.size() != strides.size()) {
+    throw std::invalid_argument("Tensor: shape/stride rank mismatch.");
+  }
   size_t num_elements = 1;
   for (auto d : shape)
     num_elements *= d;
-
-  // Calculate exact physical byte size of the mapped block
   size_t block_size = get_block_size(dtype);
-  size_t type_size = get_type_size(dtype);
-
   if (num_elements % block_size != 0) {
     throw std::invalid_argument("Tensor shape is not divisible by block size.");
   }
-
-  size_t total_bytes = (num_elements / block_size) * type_size;
-
+  size_t total_bytes = (num_elements / block_size) * get_type_size(dtype);
   storage = std::make_shared<Storage>(external_ptr, total_bytes);
 }
 
-// --- Metadata Queries ---
+// ===========================================================================
+// Metadata
+// ===========================================================================
 
 size_t Tensor::numel() const {
   if (shape.empty())
@@ -107,8 +148,8 @@ size_t Tensor::numel() const {
 
 bool Tensor::is_contiguous() const {
   size_t expected_stride = 1;
-  for (int i = shape.size() - 1; i >= 0; --i) {
-    if (strides[i] != expected_stride)
+  for (int i = static_cast<int>(shape.size()) - 1; i >= 0; --i) {
+    if (shape[i] != 1 && strides[i] != expected_stride)
       return false;
     expected_stride *= shape[i];
   }
@@ -118,25 +159,29 @@ bool Tensor::is_contiguous() const {
 Tensor Tensor::contiguous() const {
   if (is_contiguous())
     return *this;
-
-  std::vector<float> new_data(numel(), 0.0f);
-  Tensor result(new_data, shape);
-
+  if (dtype_ != DataType::FP32) {
+    throw std::runtime_error("contiguous(): only FP32 tensors can be re-laid out.");
+  }
+  Tensor result(std::vector<float>(numel()), shape);
   float *dst = result.data_ptr();
-  size_t count = numel();
-  for (size_t i = 0; i < count; ++i) {
-    std::vector<size_t> idx = unravel_index(i, shape);
-    dst[i] = this->at(idx);
+  const float *src = reinterpret_cast<const float *>(storage->data());
+  const vector<size_t> *str[1] = {&strides};
+  const size_t base[1] = {offset};
+  StridedWalker<1> w(shape, str, base);
+  const size_t n = numel();
+  for (size_t i = 0; i < n; ++i, w.next()) {
+    dst[i] = src[w.off[0]];
   }
   return result;
 }
 
-// --- View Manipulators ---
+// ===========================================================================
+// Views
+// ===========================================================================
 
 Tensor Tensor::transpose() const {
   if (rank() != 2)
-    throw std::invalid_argument(
-        "transpose() without args requires a 2D tensor.");
+    throw std::invalid_argument("transpose() without args requires a 2D tensor.");
   return transpose(0, 1);
 }
 
@@ -148,7 +193,9 @@ Tensor Tensor::transpose(size_t dim0, size_t dim1) const {
   std::vector<size_t> new_strides = strides;
   std::swap(new_shape[dim0], new_shape[dim1]);
   std::swap(new_strides[dim0], new_strides[dim1]);
-  return Tensor(storage, offset, new_shape, new_strides);
+  Tensor t(storage, offset, new_shape, new_strides);
+  t.dtype_ = dtype_;
+  return t;
 }
 
 Tensor Tensor::slice(size_t dim, size_t index) const {
@@ -156,14 +203,13 @@ Tensor Tensor::slice(size_t dim, size_t index) const {
     throw std::invalid_argument("Dimension out of range.");
   if (index >= shape[dim])
     throw std::out_of_range("Slice index out of bounds.");
-
-  size_t new_offset = offset + (index * strides[dim]);
   vector<size_t> new_shape = shape;
   vector<size_t> new_strides = strides;
-
   new_shape.erase(new_shape.begin() + dim);
   new_strides.erase(new_strides.begin() + dim);
-  return Tensor(storage, new_offset, new_shape, new_strides);
+  Tensor t(storage, offset + index * strides[dim], new_shape, new_strides);
+  t.dtype_ = dtype_;
+  return t;
 }
 
 Tensor Tensor::slice(size_t dim, size_t start, size_t end) const {
@@ -171,18 +217,16 @@ Tensor Tensor::slice(size_t dim, size_t start, size_t end) const {
     throw std::invalid_argument("Dimension out of range.");
   if (start > end || end > shape[dim])
     throw std::out_of_range("Slice range out of bounds.");
-
-  size_t new_offset = offset + (start * strides[dim]);
   vector<size_t> new_shape = shape;
   new_shape[dim] = end - start;
-
-  return Tensor(storage, new_offset, new_shape, strides);
+  Tensor t(storage, offset + start * strides[dim], new_shape, strides);
+  t.dtype_ = dtype_;
+  return t;
 }
 
 Tensor Tensor::reshape(const vector<size_t> &new_shape) const {
   if (!is_contiguous())
     throw std::runtime_error("Cannot reshape a non-contiguous tensor.");
-
   size_t new_numel = 1;
   for (size_t s : new_shape)
     new_numel *= s;
@@ -190,14 +234,15 @@ Tensor Tensor::reshape(const vector<size_t> &new_shape) const {
     std::string err = "Reshape changes total elements. Old shape: [";
     for (size_t s : shape)
       err += std::to_string(s) + ", ";
-    err += "] (numel=" + std::to_string(numel()) + ") -> New shape: [";
+    err += "] -> New shape: [";
     for (size_t s : new_shape)
       err += std::to_string(s) + ", ";
-    err += "] (new_numel=" + std::to_string(new_numel) + ")";
+    err += "]";
     throw std::invalid_argument(err);
   }
-
-  return Tensor(storage, offset, new_shape, compute_strides(new_shape));
+  Tensor t(storage, offset, new_shape, compute_strides(new_shape));
+  t.dtype_ = dtype_;
+  return t;
 }
 
 Tensor Tensor::flatten() const { return reshape({numel()}); }
@@ -205,14 +250,23 @@ Tensor Tensor::flatten() const { return reshape({numel()}); }
 Tensor Tensor::unsqueeze(size_t dim) const {
   if (dim > shape.size())
     throw std::out_of_range("Unsqueeze dimension out of bounds.");
-  vector<size_t> new_shape = shape;
-  new_shape.insert(new_shape.begin() + dim, 1);
-
-  vector<size_t> new_strides = strides;
-  size_t new_stride = (dim < strides.size()) ? strides[dim] : 1;
-  new_strides.insert(new_strides.begin() + dim, new_stride);
-
-  return Tensor(storage, offset, new_shape, new_strides);
+  const size_t new_stride = (dim < strides.size()) ? strides[dim] * shape[dim] : 1;
+  vector<size_t> new_shape, new_strides;
+  new_shape.reserve(shape.size() + 1);
+  new_strides.reserve(shape.size() + 1);
+  for (size_t i = 0; i <= shape.size(); ++i) {
+    if (i == dim) {
+      new_shape.push_back(1);
+      new_strides.push_back(new_stride);
+    }
+    if (i < shape.size()) {
+      new_shape.push_back(shape[i]);
+      new_strides.push_back(strides[i]);
+    }
+  }
+  Tensor t(storage, offset, new_shape, new_strides);
+  t.dtype_ = dtype_;
+  return t;
 }
 
 Tensor Tensor::squeeze(size_t dim) const {
@@ -220,13 +274,13 @@ Tensor Tensor::squeeze(size_t dim) const {
     throw std::out_of_range("Squeeze dimension out of bounds.");
   if (shape[dim] != 1)
     throw std::invalid_argument("Can only squeeze dimensions of size 1.");
-
   vector<size_t> new_shape = shape;
   vector<size_t> new_strides = strides;
-
   new_shape.erase(new_shape.begin() + dim);
   new_strides.erase(new_strides.begin() + dim);
-  return Tensor(storage, offset, new_shape, new_strides);
+  Tensor t(storage, offset, new_shape, new_strides);
+  t.dtype_ = dtype_;
+  return t;
 }
 
 Tensor Tensor::broadcast_to(const vector<size_t> &target_shape) const {
@@ -234,14 +288,11 @@ Tensor Tensor::broadcast_to(const vector<size_t> &target_shape) const {
   size_t current_rank = shape.size();
   if (target_rank < current_rank)
     throw std::invalid_argument("Target rank too small.");
-
   vector<size_t> new_shape = shape;
   vector<size_t> new_strides = strides;
   size_t rank_diff = target_rank - current_rank;
-
   new_shape.insert(new_shape.begin(), rank_diff, 1);
   new_strides.insert(new_strides.begin(), rank_diff, 0);
-
   for (size_t i = 0; i < target_rank; i++) {
     if (new_shape[i] != target_shape[i]) {
       if (new_shape[i] == 1) {
@@ -252,10 +303,14 @@ Tensor Tensor::broadcast_to(const vector<size_t> &target_shape) const {
       }
     }
   }
-  return Tensor(storage, offset, new_shape, new_strides);
+  Tensor t(storage, offset, new_shape, new_strides);
+  t.dtype_ = dtype_;
+  return t;
 }
 
-// --- Math Operations ---
+// ===========================================================================
+// Element-wise math
+// ===========================================================================
 
 Tensor Tensor::operator+(const Tensor &other) const {
   if (this->is_empty())
@@ -263,285 +318,267 @@ Tensor Tensor::operator+(const Tensor &other) const {
   if (other.is_empty())
     return *this;
 
-  vector<size_t> target_shape =
-      compute_broadcast_shape(this->shape, other.shape);
-  Tensor a_bcast = this->broadcast_to(target_shape);
-  Tensor b_bcast = other.broadcast_to(target_shape);
+  // Fast path: identical shapes, both dense
+  if (shape == other.shape && is_contiguous() && other.is_contiguous()) {
+    const size_t n = numel();
+    Tensor result(vector<float>(n), shape);
+    const float *a = data_ptr();
+    const float *b = other.data_ptr();
+    float *c = result.data_ptr();
+    for (size_t i = 0; i < n; ++i)
+      c[i] = a[i] + b[i];
+    return result;
+  }
 
-  size_t total_elements = 1;
-  for (size_t dim : target_shape)
-    total_elements *= dim;
-  vector<float> out_data(total_elements, 0.0f);
-
-  Tensor result(out_data, target_shape);
-  for (size_t i = 0; i < total_elements; ++i) {
-    vector<size_t> idx = unravel_index(i, target_shape);
-    result.at(idx) = a_bcast.at(idx) + b_bcast.at(idx);
+  vector<size_t> target_shape = compute_broadcast_shape(shape, other.shape);
+  Tensor a_b = broadcast_to(target_shape);
+  Tensor b_b = other.broadcast_to(target_shape);
+  Tensor result(vector<float>(a_b.numel()), target_shape);
+  float *c = result.data_ptr();
+  const float *pa = reinterpret_cast<const float *>(storage->data());
+  const float *pb = reinterpret_cast<const float *>(other.storage->data());
+  const vector<size_t> *str[2] = {&a_b.strides, &b_b.strides};
+  const size_t base[2] = {a_b.offset, b_b.offset};
+  StridedWalker<2> w(target_shape, str, base);
+  const size_t n = result.numel();
+  for (size_t i = 0; i < n; ++i, w.next()) {
+    c[i] = pa[w.off[0]] + pb[w.off[1]];
   }
   return result;
 }
 
 Tensor Tensor::operator*(float scalar) const {
-  size_t total_elements = numel();
-  vector<float> out_data(total_elements, 0.0f);
-  Tensor result(out_data, shape);
-
-  for (size_t i = 0; i < total_elements; ++i) {
-    vector<size_t> idx = unravel_index(i, shape);
-    result.at(idx) = this->at(idx) * scalar;
-  }
+  Tensor src = contiguous();
+  const size_t n = src.numel();
+  Tensor result(vector<float>(n), shape);
+  const float *a = src.data_ptr();
+  float *c = result.data_ptr();
+  for (size_t i = 0; i < n; ++i)
+    c[i] = a[i] * scalar;
   return result;
 }
 
-// --- Static Packing Helpers for Stage 4 ---
+// ===========================================================================
+// Matrix multiplication
+// ===========================================================================
 
 static void pack_block_A(const float *A, float *packed_A, size_t i0, size_t k0,
                          size_t i_end, size_t k_end, size_t stride_A,
                          size_t inner_stride_A) {
   size_t idx = 0;
-  for (size_t i = i0; i < i_end; i++) {
-    for (size_t k = k0; k < k_end; k++) {
+  for (size_t i = i0; i < i_end; i++)
+    for (size_t k = k0; k < k_end; k++)
       packed_A[idx++] = A[i * stride_A + k * inner_stride_A];
-    }
-  }
 }
 
 static void pack_block_B(const float *B, float *packed_B, size_t k0, size_t j0,
                          size_t k_end, size_t j_end, size_t stride_B,
                          size_t inner_stride_B) {
   size_t idx = 0;
-  for (size_t k = k0; k < k_end; k++) {
-    for (size_t j = j0; j < j_end; j++) {
+  for (size_t k = k0; k < k_end; k++)
+    for (size_t j = j0; j < j_end; j++)
       packed_B[idx++] = B[k * stride_B + j * inner_stride_B];
+}
+
+// Y[M, N] = X[M, K] · Wᵀ where W is stored as N rows of K elements (GGUF layout)
+// in any row-addressable format. Weights are consumed straight from their
+// (mmap'd) storage one block at a time; only the small activation matrix is
+// (re-)quantized, once per call.
+static void weight_rows_gemm(const float *X, size_t M, size_t K, const uint8_t *W,
+                             DataType wtype, size_t row_bytes, size_t N, float *Y) {
+  using namespace turbo;
+  const int Ki = static_cast<int>(K);
+
+  if (wtype == DataType::FP32 || wtype == DataType::FP16 || ref_dot_enabled()) {
+    // FP32/FP16 weights, or the scalar reference path (TURBO_REF_DOT=1):
+    // dequantize one weight row at a time into a per-thread buffer and use an
+    // exact fp32 dot product. Independent of activation quantization.
+    const bool is_f32 = wtype == DataType::FP32;
+    const bool is_f16 = wtype == DataType::FP16;
+#pragma omp parallel
+    {
+      std::vector<float> wbuf(is_f32 || is_f16 ? 0 : K);
+#pragma omp for schedule(dynamic, 16)
+      for (size_t n = 0; n < N; ++n) {
+        const uint8_t *w_row = W + n * row_bytes;
+        if (is_f32) {
+          const float *wf = reinterpret_cast<const float *>(w_row);
+          for (size_t m = 0; m < M; ++m)
+            Y[m * N + n] = vec_dot_f32(Ki, X + m * K, wf);
+        } else if (is_f16) {
+          for (size_t m = 0; m < M; ++m)
+            Y[m * N + n] = vec_dot_f16_f32(Ki, w_row, X + m * K);
+        } else {
+          dequantize_row_any(wtype, w_row, wbuf.data(), Ki);
+          for (size_t m = 0; m < M; ++m)
+            Y[m * N + n] = vec_dot_f32(Ki, X + m * K, wbuf.data());
+        }
+      }
+    }
+    return;
+  }
+
+  const QuantTraits *tr = get_quant_traits(wtype);
+  if (!tr)
+    throw std::runtime_error("matmul: unsupported weight dtype");
+  const size_t act_row_bytes = row_size_bytes(tr->act_type, K);
+  std::vector<uint8_t> xq(M * act_row_bytes);
+
+#pragma omp parallel for schedule(static) if (M > 1)
+  for (size_t m = 0; m < M; ++m)
+    tr->quantize(X + m * K, xq.data() + m * act_row_bytes, Ki);
+
+  const vec_dot_fn dot = tr->dot;
+  // Work unit = a chunk of NB weight rows (dynamic scheduling balances P/E
+  // cores). Within a chunk the activation row stays in L1 while it is dotted
+  // against all NB weight rows, which stay in L2 across the M loop.
+  constexpr size_t NB = 16;
+  const size_t n_chunks = (N + NB - 1) / NB;
+#pragma omp parallel for schedule(dynamic, 1)
+  for (size_t c = 0; c < n_chunks; ++c) {
+    const size_t n0 = c * NB, n1 = std::min(N, n0 + NB);
+    for (size_t m = 0; m < M; ++m) {
+      const uint8_t *x_row = xq.data() + m * act_row_bytes;
+      float *y_row = Y + m * N;
+      for (size_t n = n0; n < n1; ++n)
+        y_row[n] = dot(Ki, W + n * row_bytes, x_row);
     }
   }
 }
 
 Tensor Tensor::matmul(const Tensor &other) const {
-  if (this->get_shape().size() < 2 || other.get_shape().size() < 2) {
+  if (this->shape.size() < 2 || other.shape.size() < 2) {
     throw invalid_argument("matmul requires at least 2D tensors");
   }
+  const size_t rank = shape.size();
 
-  size_t rank = this->get_shape().size();
-
-  // Phase 4: Intercept Q8_0 weights and route to Quantized Math
-  if (this->dtype_ == DataType::FP32 && other.dtype_ == DataType::Q8_0) {
-    // other (W) is expected to be shape [out_features, in_features] (i.e. [N,
-    // K]) this (X) is shape [batch*seq_len, in_features] (i.e. [M, K])
-
+  // ---- Weight-row path: other is a 2-D weight [K, N] whose memory is N rows
+  //      of K elements (all quantized types, and GGUF FP32/FP16 weights). ----
+  const bool rows_layout =
+      other.shape.size() == 2 &&
+      (is_quantized(other.dtype_) || other.dtype_ == DataType::FP16 ||
+       (other.dtype_ == DataType::FP32 && other.strides[0] == 1 &&
+        other.strides[1] == other.shape[0] && other.shape[1] > 1));
+  if (dtype_ == DataType::FP32 && rows_layout) {
+    turbo::prof::Scope _p("matmul.weights");
+    const size_t K = shape[rank - 1];
+    const size_t W_K = other.shape[0];
+    const size_t W_N = other.shape[1];
+    if (K != W_K) {
+      throw invalid_argument("matmul: inner dimensions must match (got " +
+                             std::to_string(K) + " vs " + std::to_string(W_K) + ")");
+    }
+    if (K % get_block_size(other.dtype_) != 0) {
+      throw invalid_argument("matmul: K not divisible by weight block size");
+    }
     size_t M = 1;
     for (size_t i = 0; i < rank - 1; ++i)
-      M *= this->get_shape()[i];
-    size_t K = this->get_shape()[rank - 1];
+      M *= shape[i];
 
-    size_t W_K = other.get_shape()[0];
-    size_t W_N = other.get_shape()[1];
+    Tensor X = contiguous();
+    std::vector<size_t> result_shape(shape.begin(), shape.end() - 1);
+    result_shape.push_back(W_N);
+    Tensor result(std::vector<float>(M * W_N), result_shape);
 
-    if (K != W_K) {
-      throw invalid_argument(
-          "Inner dimensions must match for quantized matmul");
-    }
-
-    std::vector<size_t> result_shape = this->get_shape();
-    result_shape.back() = W_N;
-
-    std::vector<float> zeros(M * W_N, 0.0f);
-    Tensor result(zeros, result_shape);
-
-    const float *X_data = this->data_ptr();
-    float *Y_data = result.data_ptr();
-    const uint8_t *W_data =
-        reinterpret_cast<const uint8_t *>(other.storage->data());
-
-    size_t block_size = get_block_size(DataType::Q8_0);
-    size_t type_size = get_type_size(DataType::Q8_0);
-    size_t row_bytes = (W_K / block_size) * type_size;
-    size_t nb = W_K / block_size;
-
-    std::vector<uint8_t> x_quantized(M * nb * type_size);
-
-// Pre-quantize all M rows of X
-#pragma omp parallel for
-    for (size_t m = 0; m < M; ++m) {
-      turbo::quantize_row_q8_0(X_data + m * K,
-                               x_quantized.data() + m * nb * type_size, K);
-    }
-
-#pragma omp parallel for collapse(2)
-    for (size_t m = 0; m < M; ++m) {
-      for (size_t n = 0; n < W_N; ++n) {
-        const void *w_row = W_data + n * row_bytes;
-        // const void* x_row = x_quantized.data() + m * nb * type_size;
-        // Y_data[m * W_N + n] = turbo::vec_dot_q8_0_q8_0_avx2(W_K, w_row,
-        // x_row);
-
-        const float *x_fp32 = X_data + m * K;
-        Y_data[m * W_N + n] = turbo::vec_dot_q8_0_f32(W_K, w_row, x_fp32);
-      }
-    }
-    return result;
-  } else if (this->dtype_ == DataType::FP32 && other.dtype_ == DataType::Q4_0) {
-    size_t M = 1;
-    for (size_t i = 0; i < rank - 1; ++i)
-      M *= this->get_shape()[i];
-    size_t K = this->get_shape()[rank - 1];
-
-    size_t W_K = other.get_shape()[0];
-    size_t W_N = other.get_shape()[1];
-
-    if (K != W_K) {
-      throw invalid_argument(
-          "Inner dimensions must match for quantized matmul");
-    }
-
-    std::vector<size_t> result_shape = this->get_shape();
-    result_shape.back() = W_N;
-
-    std::vector<float> zeros(M * W_N, 0.0f);
-    Tensor result(zeros, result_shape);
-
-    const float *X_data = this->data_ptr();
-    float *Y_data = result.data_ptr();
-    const uint8_t *W_data =
-        reinterpret_cast<const uint8_t *>(other.storage->data());
-
-    size_t block_size = get_block_size(DataType::Q4_0);
-    size_t type_size = get_type_size(DataType::Q4_0);
-    size_t row_bytes = (W_K / block_size) * type_size;
-    size_t nb = W_K / block_size;
-
-    // Quantize Once Optimization: Compress FP32 into Q8_0
-    size_t q8_type_size = get_type_size(DataType::Q8_0);
-    std::vector<uint8_t> x_quantized(M * nb * q8_type_size);
-
-#pragma omp parallel for
-    for (size_t m = 0; m < M; ++m) {
-      turbo::quantize_row_q8_0(X_data + m * K,
-                               x_quantized.data() + m * nb * q8_type_size, K);
-    }
-
-#pragma omp parallel for collapse(2)
-    for (size_t m = 0; m < M; ++m) {
-      for (size_t n = 0; n < W_N; ++n) {
-        const void *w_row = W_data + n * row_bytes;
-        const void *x_row = x_quantized.data() + m * nb * q8_type_size;
-        Y_data[m * W_N + n] = turbo::vec_dot_q4_0_q8_0_avx2(W_K, w_row, x_row);
-      }
-    }
+    const size_t elem_bytes = other.dtype_ == DataType::FP32 ? 4 : (other.dtype_ == DataType::FP16 ? 2 : 0);
+    const uint8_t *W = other.storage->data() + other.offset * elem_bytes;
+    weight_rows_gemm(X.data_ptr(), M, K, W, other.dtype_, row_size_bytes(other.dtype_, K),
+                     W_N, result.data_ptr());
     return result;
   }
 
-  if (rank != other.get_shape().size()) {
-    throw invalid_argument(
-        "matmul requires both tensors to have the same rank");
+  if (dtype_ != DataType::FP32 || other.dtype_ != DataType::FP32) {
+    throw invalid_argument("matmul: unsupported dtype combination");
   }
 
+  // ---- Generic batched strided FP32 GEMM (cache-blocked, AVX2) ----
+  turbo::prof::Scope _p("matmul.fp32_generic");
+  if (rank != other.shape.size()) {
+    throw invalid_argument("matmul requires both tensors to have the same rank");
+  }
   size_t batch_size = 1;
   vector<size_t> result_shape;
-  for (size_t i = 0; i < rank - 2; ++i) {
-    if (this->get_shape()[i] != other.get_shape()[i]) {
+  for (size_t i = 0; i + 2 < rank; ++i) {
+    if (shape[i] != other.shape[i]) {
       throw invalid_argument("Batch dimensions must match");
     }
-    batch_size *= this->get_shape()[i];
-    result_shape.push_back(this->get_shape()[i]);
+    batch_size *= shape[i];
+    result_shape.push_back(shape[i]);
   }
-
-  size_t M = this->get_shape()[rank - 2];
-  size_t K = this->get_shape()[rank - 1];
-  size_t N = other.get_shape()[rank - 1];
-
-  if (K != other.get_shape()[rank - 2]) {
+  const size_t M = shape[rank - 2];
+  const size_t K = shape[rank - 1];
+  const size_t N = other.shape[rank - 1];
+  if (K != other.shape[rank - 2]) {
     throw invalid_argument("Inner dimensions must match");
   }
-
   result_shape.push_back(M);
   result_shape.push_back(N);
 
-  vector<float> zeros(batch_size * M * N, 0.0f);
-  Tensor result(zeros, result_shape);
+  Tensor result(vector<float>(batch_size * M * N, 0.0f), result_shape);
 
-  size_t stride_A = this->strides[rank - 2];
-  size_t stride_B = other.strides[rank - 2];
-  size_t stride_C = result.strides[rank - 2];
+  const size_t stride_A = strides[rank - 2];
+  const size_t stride_B = other.strides[rank - 2];
+  const size_t stride_C = result.strides[rank - 2];
+  const size_t inner_stride_A = strides[rank - 1];
+  const size_t inner_stride_B = other.strides[rank - 1];
+  constexpr size_t T = 64;
+  const size_t work = batch_size * M * N * K;
 
-  size_t inner_stride_A = this->strides[rank - 1];
-  size_t inner_stride_B = other.strides[rank - 1];
-  size_t inner_stride_C = result.strides[rank - 1];
-
-  const size_t T = 64;
-
-#pragma omp parallel for collapse(2)
+#pragma omp parallel for collapse(2) if (work > 32768)
   for (size_t b = 0; b < batch_size; ++b) {
     for (size_t i0 = 0; i0 < M; i0 += T) {
-      // Calculate batch offset
-      size_t a_offset = this->offset;
-      size_t b_offset = other.offset;
-      size_t c_offset = result.offset;
-
+      size_t a_offset = offset, b_offset = other.offset, c_offset = result.offset;
       size_t temp_b = b;
-      for (int d = rank - 3; d >= 0; --d) {
-        size_t idx = temp_b % this->get_shape()[d];
-        temp_b /= this->get_shape()[d];
-        a_offset += idx * this->strides[d];
+      for (int d = static_cast<int>(rank) - 3; d >= 0; --d) {
+        size_t idx = temp_b % shape[d];
+        temp_b /= shape[d];
+        a_offset += idx * strides[d];
         b_offset += idx * other.strides[d];
         c_offset += idx * result.strides[d];
       }
-
-      const float *A_ptr =
-          reinterpret_cast<float *>(this->storage->data()) + a_offset;
-      const float *B_ptr =
-          reinterpret_cast<float *>(other.storage->data()) + b_offset;
-      float *C_ptr =
-          reinterpret_cast<float *>(result.storage->data()) + c_offset;
+      const float *A_ptr = reinterpret_cast<const float *>(storage->data()) + a_offset;
+      const float *B_ptr = reinterpret_cast<const float *>(other.storage->data()) + b_offset;
+      float *C_ptr = reinterpret_cast<float *>(result.storage->data()) + c_offset;
 
       alignas(32) float packed_A[T * T];
       alignas(32) float packed_B[T * T];
-
-      size_t i_end = std::min(i0 + T, M);
-      size_t block_M = i_end - i0;
+      const size_t i_end = std::min(i0 + T, M);
+      const size_t block_M = i_end - i0;
 
       for (size_t k0 = 0; k0 < K; k0 += T) {
-        size_t k_end = std::min(k0 + T, K);
-        size_t block_K = k_end - k0;
-
-        pack_block_A(A_ptr, packed_A, i0, k0, i_end, k_end, stride_A,
-                     inner_stride_A);
-
+        const size_t k_end = std::min(k0 + T, K);
+        const size_t block_K = k_end - k0;
+        pack_block_A(A_ptr, packed_A, i0, k0, i_end, k_end, stride_A, inner_stride_A);
         for (size_t j0 = 0; j0 < N; j0 += T) {
-          size_t j_end = std::min(j0 + T, N);
-          size_t block_N = j_end - j0;
-
-          pack_block_B(B_ptr, packed_B, k0, j0, k_end, j_end, stride_B,
-                       inner_stride_B);
-
+          const size_t j_end = std::min(j0 + T, N);
+          const size_t block_N = j_end - j0;
+          pack_block_B(B_ptr, packed_B, k0, j0, k_end, j_end, stride_B, inner_stride_B);
           for (size_t i = 0; i < block_M; i++) {
+            float *c_row = &C_ptr[(i0 + i) * stride_C + j0];
             for (size_t k = 0; k < block_K; k++) {
-              float a_val = packed_A[i * block_K + k];
-              __m256 a_vec = _mm256_set1_ps(a_val);
+              const float a_val = packed_A[i * block_K + k];
+              const __m256 a_vec = _mm256_set1_ps(a_val);
+              const float *b_row = &packed_B[k * block_N];
               size_t j = 0;
-
               for (; j + 7 < block_N; j += 8) {
-                __m256 b_vec = _mm256_loadu_ps(&packed_B[k * block_N + j]);
-                __m256 c_vec =
-                    _mm256_loadu_ps(&C_ptr[(i0 + i) * stride_C + (j0 + j)]);
-                c_vec = _mm256_fmadd_ps(a_vec, b_vec, c_vec);
-                _mm256_storeu_ps(&C_ptr[(i0 + i) * stride_C + (j0 + j)], c_vec);
+                __m256 c_vec = _mm256_loadu_ps(c_row + j);
+                c_vec = _mm256_fmadd_ps(a_vec, _mm256_loadu_ps(b_row + j), c_vec);
+                _mm256_storeu_ps(c_row + j, c_vec);
               }
-
-              for (; j < block_N; j++) {
-                C_ptr[(i0 + i) * stride_C + (j0 + j)] +=
-                    a_val * packed_B[k * block_N + j];
-              }
+              for (; j < block_N; j++)
+                c_row[j] += a_val * b_row[j];
             }
           }
         }
       }
     }
   }
-
   return result;
 }
-// --- Indexing ---
+
+// ===========================================================================
+// Indexing / data access
+// ===========================================================================
 
 float *Tensor::data_ptr() {
   return reinterpret_cast<float *>(storage->data()) + offset;
@@ -552,15 +589,14 @@ const float *Tensor::data_ptr() const {
 }
 
 void *Tensor::data_ptr_raw() const {
-  if (dtype_ == DataType::FP32) {
-    return reinterpret_cast<void *>(reinterpret_cast<float *>(storage->data()) +
-                                    offset);
-  } else {
-    // Offset for quantized types is typically in elements, but for quantized it
-    // might just be 0 If it's not 0, we'd need to know the block size. We
-    // assume offset is 0 for weights.
-    return reinterpret_cast<void *>(static_cast<uint8_t *>(storage->data()));
+  if (dtype_ == DataType::FP32 || dtype_ == DataType::INT32) {
+    return reinterpret_cast<float *>(storage->data()) + offset;
   }
+  if (dtype_ == DataType::FP16) {
+    return reinterpret_cast<uint16_t *>(storage->data()) + offset;
+  }
+  // Quantized weights are always whole tensors (offset 0).
+  return storage->data();
 }
 
 float &Tensor::at(const vector<size_t> &indices) {
@@ -576,71 +612,44 @@ float &Tensor::at(const vector<size_t> &indices) {
 }
 
 const float &Tensor::at(const vector<size_t> &indices) const {
-  if (indices.size() != shape.size())
-    throw std::invalid_argument("Rank mismatch.");
-  size_t flat_index = offset;
-  for (size_t i = 0; i < indices.size(); i++) {
-    if (indices[i] >= shape[i])
-      throw std::out_of_range("Index out of bounds.");
-    flat_index += indices[i] * strides[i];
-  }
-  return reinterpret_cast<float *>(storage->data())[flat_index];
+  return const_cast<Tensor *>(this)->at(indices);
 }
 
-// --- Multithreading ---
+// ===========================================================================
+// Standalone packed GEMM (used by benchmarks): C[M,N] += A[M,K] · B[K,N]
+// ===========================================================================
 void matmul_threaded_packed_avx2(const float *A, const float *B, float *C,
                                  size_t M, size_t K, size_t N, size_t stride_A,
                                  size_t stride_B, size_t stride_C) {
-  const size_t T = 64;
-
+  constexpr size_t T = 64;
 #pragma omp parallel
   {
     alignas(32) float packed_A[T * T];
     alignas(32) float packed_B[T * T];
-
 #pragma omp for schedule(dynamic)
     for (size_t i0 = 0; i0 < M; i0 += T) {
-      size_t i_end = std::min(i0 + T, M);
-      size_t block_M = i_end - i0;
-
+      const size_t i_end = std::min(i0 + T, M);
+      const size_t block_M = i_end - i0;
       for (size_t k0 = 0; k0 < K; k0 += T) {
-        size_t k_end = std::min(k0 + T, K);
-        size_t block_K = k_end - k0;
-
-        // Pack A block (Thread-safe: writing to private packed_A)
+        const size_t k_end = std::min(k0 + T, K);
+        const size_t block_K = k_end - k0;
         pack_block_A(A, packed_A, i0, k0, i_end, k_end, stride_A, 1);
-
         for (size_t j0 = 0; j0 < N; j0 += T) {
-          size_t j_end = std::min(j0 + T, N);
-          size_t block_N = j_end - j0;
-
-          // Pack B block (Thread-safe: writing to private packed_B)
+          const size_t j_end = std::min(j0 + T, N);
+          const size_t block_N = j_end - j0;
           pack_block_B(B, packed_B, k0, j0, k_end, j_end, stride_B, 1);
-
-          // --- INNER LOOP: AVX2 Math strictly on Packed Buffers ---
           for (size_t i = 0; i < block_M; i++) {
             for (size_t k = 0; k < block_K; k++) {
-
-              float a_val = packed_A[i * block_K + k];
-              __m256 a_vec = _mm256_set1_ps(a_val);
-
+              const float a_val = packed_A[i * block_K + k];
+              const __m256 a_vec = _mm256_set1_ps(a_val);
               size_t j = 0;
-
               for (; j + 7 < block_N; j += 8) {
-                __m256 b_vec = _mm256_loadu_ps(&packed_B[k * block_N + j]);
-                // Safe write to C: Every thread has a unique 'i0',
-                // meaning they write to completely disjoint memory addresses.
-                __m256 c_vec =
-                    _mm256_loadu_ps(&C[(i0 + i) * stride_C + (j0 + j)]);
-
-                c_vec = _mm256_fmadd_ps(a_vec, b_vec, c_vec);
+                __m256 c_vec = _mm256_loadu_ps(&C[(i0 + i) * stride_C + (j0 + j)]);
+                c_vec = _mm256_fmadd_ps(a_vec, _mm256_loadu_ps(&packed_B[k * block_N + j]), c_vec);
                 _mm256_storeu_ps(&C[(i0 + i) * stride_C + (j0 + j)], c_vec);
               }
-
-              for (; j < block_N; j++) {
-                C[(i0 + i) * stride_C + (j0 + j)] +=
-                    a_val * packed_B[k * block_N + j];
-              }
+              for (; j < block_N; j++)
+                C[(i0 + i) * stride_C + (j0 + j)] += a_val * packed_B[k * block_N + j];
             }
           }
         }
@@ -648,7 +657,10 @@ void matmul_threaded_packed_avx2(const float *A, const float *B, float *C,
     }
   }
 }
-// --- Utilities ---
+
+// ===========================================================================
+// Utilities
+// ===========================================================================
 
 void Tensor::print() const {
   if (shape.size() != 2) {
@@ -663,64 +675,28 @@ void Tensor::print() const {
     cout << "\n";
   }
 }
-// Helper to convert a flat logical index to multi-dimensional coordinates
-std::vector<size_t> compute_coords(size_t logical_index,
-                                   const std::vector<size_t> &shape) {
-  std::vector<size_t> coords(shape.size());
-  for (int i = shape.size() - 1; i >= 0; --i) {
-    coords[i] = logical_index % shape[i];
-    logical_index /= shape[i];
-  }
-  return coords;
-}
-
-// Helper to convert multi-dimensional coordinates to a physical memory offset
-// using strides
-size_t compute_physical_offset(const std::vector<size_t> &coords,
-                               const std::vector<size_t> &strides,
-                               size_t base_offset) {
-  size_t offset = base_offset;
-  for (size_t i = 0; i < coords.size(); ++i) {
-    offset += coords[i] * strides[i];
-  }
-  return offset;
-}
 
 void Tensor::copy_(const Tensor &src) {
-  // 1. Shape Validation
   if (this->shape != src.shape) {
-    throw std::invalid_argument(
-        "Tensor::copy_ failed: Target and source shapes must match exactly.");
+    throw std::invalid_argument("Tensor::copy_ failed: Target and source shapes must match exactly.");
   }
   if (this->dtype_ != src.dtype_) {
-    throw std::invalid_argument(
-        "Tensor::copy_ failed: Target and source data types must match.");
+    throw std::invalid_argument("Tensor::copy_ failed: Target and source data types must match.");
   }
-
-  size_t total_elements = this->numel();
-  float *dest_ptr = reinterpret_cast<float *>(this->storage->data());
-  const float *src_ptr = reinterpret_cast<const float *>(src.storage->data());
-
-  // 2. Fast Path: Both tensors are contiguous in memory
-  if (this->is_contiguous() && src.is_contiguous()) {
-    std::memcpy(dest_ptr + this->offset, src_ptr + src.offset,
-                total_elements * sizeof(float));
+  if (this->dtype_ != DataType::FP32) {
+    throw std::invalid_argument("Tensor::copy_ supports FP32 only.");
+  }
+  const size_t n = numel();
+  float *dst = reinterpret_cast<float *>(storage->data());
+  const float *s = reinterpret_cast<const float *>(src.storage->data());
+  if (is_contiguous() && src.is_contiguous()) {
+    std::memmove(dst + offset, s + src.offset, n * sizeof(float));
     return;
   }
-
-  // 3. Strided Path: One or both tensors are sliced views (Non-contiguous)
-  // We iterate over the logical layout and map to physical memory via strides
-  for (size_t i = 0; i < total_elements; ++i) {
-    // Find N-dimensional coordinates for the current logical index
-    std::vector<size_t> coords = compute_coords(i, this->shape);
-
-    // Map coordinates to physical memory locations
-    size_t dest_physical_idx =
-        compute_physical_offset(coords, this->strides, this->offset);
-    size_t src_physical_idx =
-        compute_physical_offset(coords, src.strides, src.offset);
-
-    // Execute the single element copy
-    dest_ptr[dest_physical_idx] = src_ptr[src_physical_idx];
+  const vector<size_t> *str[2] = {&strides, &src.strides};
+  const size_t base[2] = {offset, src.offset};
+  StridedWalker<2> w(shape, str, base);
+  for (size_t i = 0; i < n; ++i, w.next()) {
+    dst[w.off[0]] = s[w.off[1]];
   }
 }

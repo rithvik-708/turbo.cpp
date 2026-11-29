@@ -1,18 +1,19 @@
 // src/nn/rmsnorm.cpp
 #include "../../include/turbo/nn/rmsnorm.hpp"
 #include <cmath>
+#include "turbo/core/profiler.hpp"
 #include <stdexcept>
 
 namespace turbo {
 namespace nn {
 
 RMSNorm::RMSNorm(Tensor w, float epsilon)
-    : weight(std::move(w)), epsilon(epsilon), 
+    : weight(std::move(w)), epsilon(epsilon),
       hidden_size(weight.get_shape().size() > 0 ? weight.get_shape()[0] : 0) {}
 
 RMSNorm::RMSNorm(size_t hidden_size, float epsilon)
-    : hidden_size(hidden_size), epsilon(epsilon),
-      weight(std::vector<float>(hidden_size, 0.0f), {hidden_size}) {
+    : weight(std::vector<float>(hidden_size, 0.0f), {hidden_size}),
+      epsilon(epsilon), hidden_size(hidden_size) {
 
   // Initialize the gamma weight parameter to 1.0
   for (size_t i = 0; i < hidden_size; ++i) {
@@ -20,7 +21,9 @@ RMSNorm::RMSNorm(size_t hidden_size, float epsilon)
   }
 }
 
-Tensor RMSNorm::forward(const Tensor &input) {
+Tensor RMSNorm::forward(const Tensor &input_any) {
+  prof::Scope _p("rmsnorm");
+  const Tensor input = input_any.contiguous();
   auto in_shape = input.get_shape();
   if (in_shape.empty() || in_shape.back() != hidden_size) {
     throw std::invalid_argument("Input last dimension must match hidden_size.");
@@ -48,19 +51,19 @@ Tensor RMSNorm::forward(const Tensor &input) {
     size_t row_offset = i * hidden_size;
     
     // 1. Calculate Sum of Squares
-    float sum_of_squares = 0.0f;
+    double sum_of_squares = 0.0;
     for (size_t j = 0; j < hidden_size; ++j) {
-      float val = in_ptr[row_offset + j];
-      sum_of_squares += val * val;
+      const float val = in_ptr[row_offset + j];
+      sum_of_squares += static_cast<double>(val) * val;
     }
 
-    // 2. Calculate the Root Mean Square (RMS)
-    float mean_sq = sum_of_squares / hidden_size;
-    float rms = std::sqrt(mean_sq + epsilon);
+    // 2. 1 / sqrt(mean(x^2) + eps)
+    const float scale = static_cast<float>(1.0 / std::sqrt(sum_of_squares / hidden_size + epsilon));
 
-    // 3. Normalize and apply the learned weight vector
+    // 3. Normalize and apply the learned gain
+    const float *w = weight.data_ptr();
     for (size_t j = 0; j < hidden_size; ++j) {
-      out_ptr[row_offset + j] = (in_ptr[row_offset + j] / rms) * weight.data_ptr()[j];
+      out_ptr[row_offset + j] = in_ptr[row_offset + j] * scale * w[j];
     }
   }
 

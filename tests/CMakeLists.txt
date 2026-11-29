@@ -6,10 +6,20 @@ FetchContent_Declare(
   DOWNLOAD_EXTRACT_TIMESTAMP true
 )
 set(gtest_force_shared_crt ON CACHE BOOL "" FORCE)
+set(INSTALL_GTEST OFF CACHE BOOL "" FORCE)
 FetchContent_MakeAvailable(googletest)
 
-add_executable(tensor_test test_tensor.cpp test_nn.cpp test_rope.cpp test_tokenizer.cpp test_quant.cpp)
+add_executable(tensor_test
+  test_tensor.cpp
+  test_nn.cpp
+  test_rope.cpp
+  test_tokenizer.cpp
+  test_quant.cpp
+  test_model.cpp
+  test_sampler.cpp
+)
 target_link_libraries(tensor_test PRIVATE tensor_lib gtest_main)
 
 include(GoogleTest)
-gtest_discover_tests(tensor_test)
+# Tests that load dummy_model.gguf resolve it relative to the source tree.
+gtest_discover_tests(tensor_test WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})

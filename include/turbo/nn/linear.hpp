@@ -11,8 +11,8 @@ class Linear : public Layer {
 private:
   Tensor weight;
   Tensor bias;
-  size_t in_features;
-  size_t out_features;
+  size_t in_features = 0;
+  size_t out_features = 0;
 
 public:
   // Default constructor for lazy initialization
@@ -30,6 +30,8 @@ public:
   // Getters for testing and model loading
   Tensor &get_weight() { return weight; }
   Tensor &get_bias() { return bias; }
+  size_t get_in_features() const { return in_features; }
+  size_t get_out_features() const { return out_features; }
 };
 
 } // namespace nn

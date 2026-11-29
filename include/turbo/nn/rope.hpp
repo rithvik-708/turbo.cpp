@@ -6,23 +6,42 @@
 namespace turbo {
 namespace nn {
 
+// Rotary position embedding with precomputed cos/sin tables.
+//
+// Pairing convention matters and is model/format specific:
+//   * NORMAL (default, GGUF "llama"): rotate adjacent pairs (x[2i], x[2i+1]).
+//     llama.cpp's HF->GGUF converter permutes the Q/K projection rows so that
+//     GGUF LLaMA weights expect this layout.
+//   * NEOX: rotate (x[i], x[i + n_rot/2]) (HF "rotate_half", GPT-NeoX, Qwen2).
+//
+// freq_factors (optional, n_rot/2 entries, from GGUF `rope_freqs.weight`)
+// implement Llama-3.1+ long-context scaling: theta_i /= freq_factors[i].
 class RoPE {
 private:
   size_t head_dim;
+  size_t n_rot;       // number of rotated dims (<= head_dim, even)
   size_t max_seq_len;
   float theta_base;
+  bool neox;
 
-  // 1D arrays simulating 2D caches: [max_seq_len, head_dim / 2]
-  std::vector<float> cos_cache;
+  std::vector<float> cos_cache; // [max_seq_len, n_rot/2]
   std::vector<float> sin_cache;
 
 public:
-  // Precomputes the rotation angles for the maximum expected context window
-  RoPE(size_t head_dim, size_t max_seq_len = 4096, float theta_base = 10000.0f);
+  RoPE(size_t head_dim, size_t max_seq_len = 4096, float theta_base = 10000.0f,
+       const std::vector<float> &freq_factors = {}, bool neox = false, size_t n_rot = 0);
 
-  // Mutates the tensor in-place.
-  // position_offset is crucial for the Decode phase (generating token N+1)
-  void apply_in_place(Tensor &x, size_t position_offset = 0);
+  // Rotates `x` in place. Supported layouts: [seq, head_dim] or
+  // [batch, heads, seq, head_dim] (any strides). position_offset is the
+  // absolute position of the first sequence element (KV-cache length).
+  void apply_in_place(Tensor &x, size_t position_offset = 0) const;
+
+  // Rotates one contiguous head vector of length head_dim at position `pos`.
+  void rotate(float *v, size_t pos) const;
+
+  size_t get_head_dim() const { return head_dim; }
+  size_t get_max_seq_len() const { return max_seq_len; }
+  bool is_neox() const { return neox; }
 };
 
 } // namespace nn

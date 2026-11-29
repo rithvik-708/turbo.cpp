@@ -12,14 +12,25 @@ enum class DataType {
     FP16,       // 16-bit Float (Often used for KV cache)
     Q8_0,       // 8-bit Block Quantized
     Q4_0,       // 4-bit Block Quantized
-    INT32       // For token IDs
+    INT32,      // For token IDs
+    Q4_K,       // 4-bit K-quant (256-element super-blocks)
+    Q6_K,       // 6-bit K-quant (256-element super-blocks)
+    Q8_K        // 8-bit K-quant activations (internal)
 };
+
+inline bool is_quantized(DataType t) {
+    return t == DataType::Q8_0 || t == DataType::Q4_0 || t == DataType::Q4_K ||
+           t == DataType::Q6_K || t == DataType::Q8_K;
+}
 
 // Helper function to determine block properties dynamically
 inline size_t get_block_size(DataType type) {
     switch (type) {
         case DataType::Q8_0: return QK8_0;
         case DataType::Q4_0: return QK4_0;
+        case DataType::Q4_K:
+        case DataType::Q6_K:
+        case DataType::Q8_K: return QK_K;
         default: return 1; // FP32, FP16, INT32 have a "block size" of 1
     }
 }
@@ -31,8 +42,16 @@ inline size_t get_type_size(DataType type) {
         case DataType::INT32: return 4;
         case DataType::Q8_0: return sizeof(turbo::block_q8_0);
         case DataType::Q4_0: return sizeof(turbo::block_q4_0);
+        case DataType::Q4_K: return sizeof(turbo::block_q4_K);
+        case DataType::Q6_K: return sizeof(turbo::block_q6_K);
+        case DataType::Q8_K: return sizeof(turbo::block_q8_K);
         default: return 0;
     }
+}
+
+// Physical bytes for `n` logical elements of `type` (n must be block-aligned).
+inline size_t row_size_bytes(DataType type, size_t n) {
+    return (n / get_block_size(type)) * get_type_size(type);
 }
 
 // Supported Hardware Devices
@@ -117,14 +136,19 @@ public:
   Tensor(std::shared_ptr<Storage> st, size_t off, std::vector<size_t> s,
          std::vector<size_t> str);
          
-  // NEW: Zero-copy mmap constructor
+  // Zero-copy mmap constructor (row-major strides over `shape`)
   Tensor(const std::vector<size_t>& shape, DataType dtype, void* external_ptr);
+  // Zero-copy mmap constructor with explicit element strides
+  Tensor(const std::vector<size_t>& shape, const std::vector<size_t>& strides,
+         DataType dtype, void* external_ptr);
 
   // Metadata Queries
   bool is_empty() const { return storage == nullptr || storage->data() == nullptr; }
   size_t rank() const { return shape.size(); }
   size_t numel() const;
   const std::vector<size_t> &get_shape() const { return shape; }
+  const std::vector<size_t> &get_strides() const { return strides; }
+  size_t get_offset() const { return offset; }
   DataType dtype() const { return dtype_; }
   Device device() const { return device_; }
   bool is_contiguous() const;

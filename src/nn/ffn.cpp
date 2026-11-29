@@ -7,12 +7,13 @@ namespace turbo {
 namespace nn {
 
 FeedForward::FeedForward(Tensor gate, Tensor down, Tensor up)
-    : gate_proj(std::move(gate)), down_proj(std::move(down)), up_proj(std::move(up)) {}
+    : gate_proj(std::move(gate)), up_proj(std::move(up)), down_proj(std::move(down)) {}
 
 FeedForward::FeedForward(size_t embed_dim, size_t intermediate_size)
     : gate_proj(embed_dim, intermediate_size),
       up_proj(embed_dim, intermediate_size),
       down_proj(intermediate_size, embed_dim) {}
+
 
 Tensor FeedForward::forward(const Tensor &input) {
   // 1. Generate Gate & Up matrices
