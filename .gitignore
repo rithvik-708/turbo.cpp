@@ -1,0 +1,60 @@
+# Build directories
+build/
+bin/
+lib/
+*.o
+*.a
+*.so
+*.dylib
+
+# IDEs and Editors
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# CMake
+CMakeCache.txt
+CMakeFiles/
+CMakeScripts/
+Makefile
+cmake_install.cmake
+install_manifest.txt
+compile_commands.json
+CTestTestfile.cmake
+_deps/
+
+# Compiled Binaries
+./turbo
+./tests/tensor_test
+
+# OS and Editor Cache
+.clangd/
+.cache/
+.DS_Store
+
+# Python and virtual environments
+.venv/
+__pycache__/
+
+# Large Model files
+*.gguf
+
+# Profiling data
+perf.data
+perf.data.old
+
+# Temporary test binaries and scripts
+a.out
+test_struct.cpp
+test_tiny.py
+input.txt
+
+# Root Binaries
+/turbo
+/turbo_benchmark
+/benchmark_gemm
+
+
+# Native Windows build dir
+build-mingw/
