@@ -1,6 +1,7 @@
 #include "turbo/model/minigpt.hpp"
 #include "turbo/core/kv_cache.hpp"
 #include "turbo/loader/gguf_loader.hpp"
+#include "turbo/core/repro_bugs.hpp"
 #include <iostream>
 #include <stdexcept>
 
@@ -47,13 +48,13 @@ MiniGPT::MiniGPT(GGUFLoader &loader, size_t n_ctx, bool verbose)
 
   // One RoPE table shared by every layer, sized to the runtime context.
   std::vector<float> freq_factors;
-  if (loader.has_tensor("rope_freqs.weight")) {
+  if (loader.has_tensor("rope_freqs.weight") && !repro_bug("ropefreqs")) {
     Tensor ff = loader.get_tensor("rope_freqs.weight");
     if (ff.dtype() != DataType::FP32) throw std::runtime_error("rope_freqs.weight must be F32");
     const float *p = static_cast<const float *>(ff.data_ptr_raw());
     freq_factors.assign(p, p + ff.numel());
   }
-  const bool neox = arch_uses_neox_rope(loader.architecture());
+  const bool neox = arch_uses_neox_rope(loader.architecture()) || repro_bug("rope");
   const size_t n_rot = loader.get_rope_dim_count() ? loader.get_rope_dim_count() : head_dim_;
   rope_ = std::make_shared<nn::RoPE>(head_dim_, n_ctx, loader.get_rope_freq_base(),
                                      freq_factors, neox, n_rot);

@@ -299,6 +299,9 @@ int main(int argc, char **argv) {
               << std::fixed << std::setprecision(1) << "[turbo] mmap+parse: " << mmap_ms
               << " ms | total load: " << load_ms << " ms | file: " << loader.file_size() / (1024.0 * 1024.0)
               << " MB\n";
+    if (const char *bug = std::getenv("TURBO_BUG"); bug && *bug) {
+      std::cerr << "[repro] re-injected bugs: TURBO_BUG=" << bug << "\n";
+    }
     if (opt.verbose) loader.print_summary();
 
     auto on_text = [](const std::string &s) { std::cout << s << std::flush; };

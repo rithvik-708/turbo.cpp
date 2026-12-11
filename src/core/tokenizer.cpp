@@ -1,5 +1,6 @@
 #include "turbo/core/tokenizer.hpp"
 #include "turbo/loader/gguf_loader.hpp"
+#include "turbo/core/repro_bugs.hpp"
 #include <algorithm>
 #include <climits>
 #include <cstdio>
@@ -394,7 +395,8 @@ void Tokenizer::spm_encode(const std::string& text, std::vector<int>& out) const
 void Tokenizer::encode_plain(const std::string& text, std::vector<int>& out, bool prefix_space) {
     if (text.empty()) return;
     if (type_ == TokenizerType::BPE) {
-        for (const auto& w : pretokenize(text)) bpe_word(w, out);
+        if (repro_bug("pretok")) bpe_word(text, out);
+        else for (const auto& w : pretokenize(text)) bpe_word(w, out);
     } else {
         std::string s;
         s.reserve(text.size() + 8);
