@@ -55,6 +55,6 @@ input.txt
 /turbo_benchmark
 /benchmark_gemm
 
-
+/prompt.md
 # Native Windows build dir
 build-mingw/
