@@ -5,7 +5,9 @@
 #include "turbo/cuda/cuda_check.hpp"
 #include "turbo/cuda/device.hpp"
 
+#include <cuda_fp16.h>
 #include <gtest/gtest.h>
+#include <tuple>
 
 #include <vector>
 
@@ -254,28 +256,42 @@ TEST(CudaOps, RopeMatchesCpuBothLayouts) {
   }
 }
 
-// Two histories, at head_dim 64 and 128:
+// Two histories, at head_dim 64, 96 (no flash-decoding: simple kernel) and 128:
 //  - an empty cache filled by a 40-token prefill (several query tiles of the
 //    tiled kernel, a partial last tile, early queries whose later key tiles
 //    are fully masked), then 6 more tokens and 1 decode token;
 //  - a cache already holding 250 positions, then 6 tokens and 1.
-// Exercises the causal mask, GQA head sharing and both GPU kernels.
-class CudaAttention : public ::testing::TestWithParam<size_t> {};
+// Exercises the causal mask, GQA head sharing and all three GPU kernels
+// (tiled prefill, flash-decoding with one and with several splits).
+// With an FP16 GPU cache, the CPU reference stores the same FP16-rounded K/V,
+// so the tolerance stays tight: it checks the kernels, not the rounding.
+class CudaAttention : public ::testing::TestWithParam<std::tuple<size_t, DataType>> {};
+
+std::vector<float> round_to_half(std::vector<float> v) {
+  for (float &x : v) x = __half2float(__float2half_rn(x));
+  return v;
+}
 
 TEST_P(CudaAttention, KvStoreAndAttentionMatchCpu) {
   SKIP_WITHOUT_GPU();
-  const size_t hd = GetParam();
+  const auto [hd, kv_type] = GetParam();
+  const bool f16 = kv_type == DataType::FP16;
   const ops::AttentionParams p{8, 2, hd};
   const size_t q_row = 8 * hd, kv_row = 2 * hd, max_seq = 300;
   for (size_t first : {size_t{0}, size_t{250}}) {
-    Tensor c_k = Tensor(random_floats(max_seq * kv_row, 9), {max_seq, 2, hd});
-    Tensor c_v = Tensor(random_floats(max_seq * kv_row, 10), {max_seq, 2, hd});
-    Tensor g_k = c_k.to(Device::CUDA), g_v = c_v.to(Device::CUDA);
+    // Pre-filled history (already FP16-exact when testing an FP16 cache).
+    auto k0 = random_floats(max_seq * kv_row, 9), v0 = random_floats(max_seq * kv_row, 10);
+    if (f16) k0 = round_to_half(k0), v0 = round_to_half(v0);
+    Tensor c_k = Tensor(k0, {max_seq, 2, hd}), c_v = Tensor(v0, {max_seq, 2, hd});
+    Tensor g_k = Tensor::zeros({max_seq, 2, hd}, Device::CUDA, kv_type);
+    Tensor g_v = Tensor::zeros({max_seq, 2, hd}, Device::CUDA, kv_type);
+    ops::kv_store(g_k, Tensor(k0, {max_seq, kv_row}).to(Device::CUDA), 0);
+    ops::kv_store(g_v, Tensor(v0, {max_seq, kv_row}).to(Device::CUDA), 0);
     size_t start = first;
     for (size_t n_q : first == 0 ? std::vector<size_t>{40, 6, 1} : std::vector<size_t>{6, 1}) {
-      Tensor c_new(random_floats(n_q * kv_row, 11 + n_q), {n_q, kv_row});
-      ops::kv_store(c_k, c_new, start);
-      ops::kv_store(g_k, c_new.to(Device::CUDA), start);
+      const auto fresh = random_floats(n_q * kv_row, 11 + n_q);
+      ops::kv_store(c_k, Tensor(f16 ? round_to_half(fresh) : fresh, {n_q, kv_row}), start);
+      ops::kv_store(g_k, Tensor(fresh, {n_q, kv_row}).to(Device::CUDA), start); // GPU rounds itself
       Tensor c_q(random_floats(n_q * q_row, 20 + n_q), {n_q, q_row});
       Tensor c_out = Tensor::zeros({n_q, q_row}), g_out = Tensor::zeros({n_q, q_row}, Device::CUDA);
       ops::attention(c_out, c_q, c_k, c_v, start + n_q, start, 0, p);
@@ -283,11 +299,69 @@ TEST_P(CudaAttention, KvStoreAndAttentionMatchCpu) {
       expect_close(host(g_out), host(c_out), 1e-5, 1e-4, "attention");
       start += n_q;
     }
-    expect_close(host(g_k), host(c_k), 0, 0, "kv_store");
+    if (!f16) expect_close(host(g_k), host(c_k), 0, 0, "kv_store");
   }
 }
 
-INSTANTIATE_TEST_SUITE_P(HeadDims, CudaAttention, ::testing::Values(size_t{64}, size_t{128}));
+INSTANTIATE_TEST_SUITE_P(Shapes, CudaAttention,
+                         ::testing::Combine(::testing::Values(size_t{64}, size_t{96}, size_t{128}),
+                                            ::testing::Values(DataType::FP32, DataType::FP16)));
+
+TEST(CudaKvCache, Fp16HalvesMemoryAndIsGpuOnly) {
+  SKIP_WITHOUT_GPU();
+  KVCache f32(16, 2, 2, 64, Device::CUDA, DataType::FP32);
+  KVCache f16(16, 2, 2, 64, Device::CUDA, DataType::FP16);
+  EXPECT_EQ(f16.size_bytes() * 2, f32.size_bytes());
+  EXPECT_EQ(f16.get_k_cache(0).dtype(), DataType::FP16);
+  EXPECT_THROW(KVCache(16, 2, 2, 64, Device::CPU, DataType::FP16), std::invalid_argument);
+}
+
+// Milestone 6 fused ops on the GPU vs the CPU.
+TEST(CudaOps, FusedOpsMatchCpu) {
+  SKIP_WITHOUT_GPU();
+  { // residual add + RMSNorm
+    const size_t T = 3, D = 3072;
+    const auto x0 = random_floats(T * D, 50), d = random_floats(T * D, 51), w = random_floats(D, 52);
+    Tensor cx(x0, {T, D}), cout = Tensor::zeros({T, D});
+    Tensor gx = cx.to(Device::CUDA), gout = Tensor::zeros({T, D}, Device::CUDA);
+    ops::add_rms_norm(cx, Tensor(d, {T, D}), cout, Tensor(w, {D}), 1e-5f);
+    ops::add_rms_norm(gx, Tensor(d, {T, D}).to(Device::CUDA), gout, Tensor(w, {D}).to(Device::CUDA), 1e-5f);
+    expect_close(host(gx), host(cx), 0, 0, "add_rms_norm x");
+    expect_close(host(gout), host(cout), 1e-6, 1e-5, "add_rms_norm out");
+  }
+  // RoPE + cache store, both pairings, partial rotation, FP32 and FP16 caches
+  const size_t T = 5, H = 8, KVH = 2, hd = 64, max_seq = 40, start = 17;
+  for (bool neox : {false, true})
+    for (DataType ct : {DataType::FP32, DataType::FP16}) {
+      nn::RoPE table(hd, 128, 500000.0f, {}, neox, /*n_rot=*/48);
+      const auto q0 = random_floats(T * H * hd, 60), k0 = random_floats(T * KVH * hd, 61),
+                 v0 = random_floats(T * KVH * hd, 62);
+      Tensor cq(q0, {T, H * hd});
+      Tensor ckc = Tensor::zeros({max_seq, KVH, hd}), cvc = Tensor::zeros({max_seq, KVH, hd});
+      ops::rope_kv_store(cq, Tensor(k0, {T, KVH * hd}), Tensor(v0, {T, KVH * hd}), ckc, cvc, H, KVH,
+                         start, start, table);
+      Tensor gq = Tensor(q0, {T, H * hd}).to(Device::CUDA), gk = Tensor(k0, {T, KVH * hd}).to(Device::CUDA);
+      Tensor gkc = Tensor::zeros({max_seq, KVH, hd}, Device::CUDA, ct);
+      Tensor gvc = Tensor::zeros({max_seq, KVH, hd}, Device::CUDA, ct);
+      ops::rope_kv_store(gq, gk, Tensor(v0, {T, KVH * hd}).to(Device::CUDA), gkc, gvc, H, KVH, start,
+                         start, table);
+      const char *what = ct == DataType::FP16 ? "rope_kv_store f16" : "rope_kv_store f32";
+      expect_close(host(gq), host(cq), 1e-5, 1e-5, what);
+      expect_close(host(gk), k0, 0, 0, "k untouched");
+      // Read the caches back as floats (FP16 bytes converted on the host).
+      const auto back = [&](const Tensor &g) {
+        if (ct == DataType::FP32) return host(g);
+        Tensor h = g.to(Device::CPU);
+        const auto *p = static_cast<const __half *>(h.data_ptr_raw());
+        std::vector<float> out(h.numel());
+        for (size_t i = 0; i < out.size(); ++i) out[i] = __half2float(p[i]);
+        return out;
+      };
+      const double tol = ct == DataType::FP16 ? 1e-3 : 1e-5; // FP16: relative 2^-11
+      expect_close(back(gkc), host(ckc), 1e-6, tol, what);
+      expect_close(back(gvc), host(cvc), 1e-6, tol, what);
+    }
+}
 
 struct FormatCase {
   DataType type;
@@ -340,6 +414,27 @@ TEST_P(CudaMatmul, MatchesExactReference) {
         const double tol = (fp16_gemm ? 2e-3 : 1e-5) * abs_sum + 1.01 * bound + 1e-5;
         ASSERT_NEAR(y[m * N + n], ref, tol) << GetParam().name << " M=" << M << " m=" << m << " n=" << n;
       }
+  }
+}
+
+// matmul_weights (shared prepared input) gives exactly what separate calls give,
+// on every path: int8 matvec (M = 1), float kernel (M = 3), cuBLAS (M = 40).
+TEST_P(CudaMatmul, SharedInputEqualsSeparateCalls) {
+  SKIP_WITHOUT_GPU();
+  const DataType t = GetParam().type;
+  const size_t K = 256;
+  auto bytes1 = random_weights(t, 37, K, 70), bytes2 = random_weights(t, 11, K, 71);
+  Tensor W1 = weight_tensor(bytes1, t, K, 37).to(Device::CUDA);
+  Tensor W2 = weight_tensor(bytes2, t, K, 11).to(Device::CUDA);
+  for (size_t M : {1, 3, 40}) {
+    Tensor X = Tensor(random_floats(M * K, 72), {M, K}).to(Device::CUDA);
+    Tensor a1 = Tensor::zeros({M, 37}, Device::CUDA), a2 = Tensor::zeros({M, 11}, Device::CUDA);
+    Tensor b1 = Tensor::zeros({M, 37}, Device::CUDA), b2 = Tensor::zeros({M, 11}, Device::CUDA);
+    ops::matmul_weight(a1, X, W1);
+    ops::matmul_weight(a2, X, W2);
+    ops::matmul_weights(X, {{&b1, &W1}, {&b2, &W2}});
+    expect_close(host(b1), host(a1), 0, 0, GetParam().name);
+    expect_close(host(b2), host(a2), 0, 0, GetParam().name);
   }
 }
 

@@ -3,6 +3,8 @@
 #include "../tensor/tensor.hpp"
 #include "layer.hpp"
 #include <random>
+#include <utility>
+#include <vector>
 
 namespace turbo {
 namespace nn {
@@ -30,6 +32,12 @@ public:
   // out[.., out_features] = input[.., in_features] · W (+ bias), written into a
   // caller-provided buffer. Used by the model's allocation-free forward pass.
   void forward_into(Tensor &out, const Tensor &input);
+
+  // out_i = layers_i(input) for layers that read the same input (q/k/v,
+  // gate/up). Same results as separate forward_into calls; GGUF row weights
+  // go through one ops::matmul_weights call so the GPU prepares input once.
+  static void forward_shared(const Tensor &input,
+                             const std::vector<std::pair<Linear *, Tensor *>> &layers);
 
   // Moves this layer's weights to `device` (a one-time copy at load).
   void move_to(Device device);

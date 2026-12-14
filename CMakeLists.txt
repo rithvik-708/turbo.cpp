@@ -134,6 +134,8 @@ if(TURBO_CUDA)
   target_link_libraries(benchmark_matvec PRIVATE tensor_lib)
   add_executable(benchmark_prefill benchmarks/benchmark_prefill.cu)
   target_link_libraries(benchmark_prefill PRIVATE tensor_lib)
+  add_executable(benchmark_decode benchmarks/benchmark_decode.cu)
+  target_link_libraries(benchmark_decode PRIVATE tensor_lib)
 endif()
 
 # ---------------------------------------------------------------------------

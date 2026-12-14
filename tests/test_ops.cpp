@@ -151,6 +151,60 @@ TEST(Ops, RejectsBadShapes) {
   EXPECT_THROW(ops::matmul_weight(out, zeros({1, 8}), plain), std::invalid_argument);
 }
 
+// Milestone 6 fused ops must give exactly what the unfused sequence gives.
+TEST(Ops, AddRmsNormEqualsAddThenRmsNorm) {
+  const size_t T = 3, D = 40;
+  const auto x0 = random_vec(T * D, 21), d = random_vec(T * D, 22), w = random_vec(D, 23);
+  Tensor xa = make(x0, {T, D}), outa = zeros({T, D});
+  ops::add(xa, xa, make(d, {T, D}));
+  ops::rms_norm(outa, xa, make(w, {D}), 1e-5f);
+  Tensor xb = make(x0, {T, D}), outb = zeros({T, D});
+  ops::add_rms_norm(xb, make(d, {T, D}), outb, make(w, {D}), 1e-5f);
+  for (size_t i = 0; i < T * D; ++i) {
+    EXPECT_EQ(xb.data_ptr()[i], xa.data_ptr()[i]);
+    EXPECT_EQ(outb.data_ptr()[i], outa.data_ptr()[i]);
+  }
+}
+
+TEST(Ops, RopeKvStoreEqualsRopeThenStore) {
+  const size_t T = 3, H = 4, KVH = 2, hd = 8, max_seq = 10, start = 4;
+  nn::RoPE table(hd, 16);
+  const auto q0 = random_vec(T * H * hd, 31), k0 = random_vec(T * KVH * hd, 32),
+             v0 = random_vec(T * KVH * hd, 33);
+  // Unfused
+  Tensor qa = make(q0, {T, H * hd}), ka = make(k0, {T, KVH * hd});
+  Tensor kca = zeros({max_seq, KVH, hd}), vca = zeros({max_seq, KVH, hd});
+  ops::rope(qa, H, start, table);
+  ops::rope(ka, KVH, start, table);
+  ops::kv_store(kca, ka, start);
+  ops::kv_store(vca, make(v0, {T, KVH * hd}), start);
+  // Fused
+  Tensor qb = make(q0, {T, H * hd}), kb = make(k0, {T, KVH * hd});
+  Tensor kcb = zeros({max_seq, KVH, hd}), vcb = zeros({max_seq, KVH, hd});
+  ops::rope_kv_store(qb, kb, make(v0, {T, KVH * hd}), kcb, vcb, H, KVH, start, start, table);
+  for (size_t i = 0; i < qa.numel(); ++i) EXPECT_EQ(qb.data_ptr()[i], qa.data_ptr()[i]);
+  for (size_t i = 0; i < kca.numel(); ++i) {
+    EXPECT_EQ(kcb.data_ptr()[i], kca.data_ptr()[i]);
+    EXPECT_EQ(vcb.data_ptr()[i], vca.data_ptr()[i]);
+  }
+  for (size_t i = 0; i < k0.size(); ++i) EXPECT_EQ(kb.data_ptr()[i], k0[i]); // k untouched
+  EXPECT_THROW(ops::rope_kv_store(qb, kb, make(v0, {T, KVH * hd}), kcb, vcb, H, KVH, 8, 8, table),
+               std::out_of_range); // 8 + 3 > 10 rows
+}
+
+TEST(Ops, MatmulWeightsEqualsSeparateCalls) {
+  const size_t M = 2, K = 8;
+  const auto x = random_vec(M * K, 41), w1 = random_vec(5 * K, 42), w2 = random_vec(3 * K, 43);
+  Tensor W1 = make(w1, {5, K}).transpose(), W2 = make(w2, {3, K}).transpose();
+  Tensor X = make(x, {M, K});
+  Tensor a1 = zeros({M, 5}), a2 = zeros({M, 3}), b1 = zeros({M, 5}), b2 = zeros({M, 3});
+  ops::matmul_weight(a1, X, W1);
+  ops::matmul_weight(a2, X, W2);
+  ops::matmul_weights(X, {{&b1, &W1}, {&b2, &W2}});
+  for (size_t i = 0; i < a1.numel(); ++i) EXPECT_EQ(b1.data_ptr()[i], a1.data_ptr()[i]);
+  for (size_t i = 0; i < a2.numel(); ++i) EXPECT_EQ(b2.data_ptr()[i], a2.data_ptr()[i]);
+}
+
 TEST(Workspace, ReserveOnlyGrows) {
   nn::Workspace ws({/*hidden*/ 16, /*q*/ 16, /*kv*/ 8, /*ffn*/ 32});
   ws.reserve(8);

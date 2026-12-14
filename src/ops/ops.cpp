@@ -42,8 +42,8 @@ namespace {
 }
 
 // All tensors of one op call must live on the same device; returns it.
-Device common_device(const char *op, std::initializer_list<const Tensor *> ts) {
-  const Device d = (*ts.begin())->device();
+Device common_device(const char *op, const std::vector<const Tensor *> &ts) {
+  const Device d = ts.front()->device();
   for (const Tensor *t : ts)
     if (t->device() != d) fail(op, "tensors are on different devices");
   return d;
@@ -56,6 +56,13 @@ Device common_device(const char *op, std::initializer_list<const Tensor *> ts) {
 // Activations must be dense FP32 so kernels can index them as plain arrays.
 void require_f32_dense(const char *op, const char *name, const Tensor &t) {
   if (t.dtype() != DataType::FP32) fail(op, std::string(name) + " must be FP32");
+  if (!t.is_contiguous()) fail(op, std::string(name) + " must be contiguous");
+}
+
+// KV-cache tensors: dense, FP32 or FP16 (FP16 is GPU only, checked per device).
+void require_kv_dense(const char *op, const char *name, const Tensor &t) {
+  if (t.dtype() != DataType::FP32 && t.dtype() != DataType::FP16)
+    fail(op, std::string(name) + " must be FP32 or FP16");
   if (!t.is_contiguous()) fail(op, std::string(name) + " must be contiguous");
 }
 
@@ -72,8 +79,13 @@ bool is_row_weight(const Tensor &w) {
          (t == DataType::FP32 && st[0] == 1 && st[1] == shape[0] && shape[1] > 1);
 }
 
-void matmul_weight(Tensor &out, const Tensor &x, const Tensor &w) {
-  const char *op = "matmul_weight";
+namespace {
+
+// Validates one product out = x · wᵀ and returns {M, K, N}.
+struct MatmulDims {
+  size_t M, K, N;
+};
+MatmulDims check_matmul(const char *op, const Tensor &out, const Tensor &x, const Tensor &w) {
   require_f32_dense(op, "x", x);
   require_f32_dense(op, "out", out);
   if (!is_row_weight(w)) fail(op, "weight is not a GGUF row-layout matrix");
@@ -85,7 +97,14 @@ void matmul_weight(Tensor &out, const Tensor &x, const Tensor &w) {
   if (K % get_block_size(w.dtype()) != 0) fail(op, "K not divisible by weight block size");
   const size_t M = x.numel() / K;
   if (last_dim(out) != N || out.numel() != M * N) fail(op, "output shape must be [M, N]");
+  return {M, K, N};
+}
 
+} // namespace
+
+void matmul_weight(Tensor &out, const Tensor &x, const Tensor &w) {
+  const char *op = "matmul_weight";
+  const auto [M, K, N] = check_matmul(op, out, x, w);
   switch (common_device(op, {&out, &x, &w})) {
   case Device::CPU:
     cpu::matmul_weight(x.data_ptr(), M, K, static_cast<const uint8_t *>(w.data_ptr_raw()),
@@ -93,6 +112,36 @@ void matmul_weight(Tensor &out, const Tensor &x, const Tensor &w) {
     return;
     GPU_CASE(gpu::matmul_weight(fptr(x), M, K, bptr(w), w.dtype(), row_size_bytes(w.dtype(), K),
                                 N, fptr(out)))
+  default:
+    unsupported_device(op);
+  }
+}
+
+void matmul_weights(const Tensor &x, const std::vector<WeightProduct> &products) {
+  const char *op = "matmul_weights";
+  if (products.empty()) return;
+  std::vector<const Tensor *> all{&x};
+  for (const auto &p : products) {
+    check_matmul(op, *p.out, x, *p.w);
+    all.push_back(p.out);
+    all.push_back(p.w);
+  }
+  switch (common_device(op, all)) {
+  case Device::CPU:
+    for (const auto &p : products) matmul_weight(*p.out, x, *p.w);
+    return;
+#ifdef TURBO_WITH_CUDA
+  case Device::CUDA: {
+    const size_t K = last_dim(x), M = x.numel() / K;
+    std::vector<gpu::WeightJob> jobs;
+    for (const auto &p : products) {
+      const DataType t = p.w->dtype();
+      jobs.push_back({bptr(*p.w), t, row_size_bytes(t, K), p.w->get_shape()[1], fptr(*p.out)});
+    }
+    gpu::matmul_weights(fptr(x), M, K, jobs.data(), jobs.size());
+    return;
+  }
+#endif
   default:
     unsupported_device(op);
   }
@@ -149,6 +198,28 @@ void rms_norm(Tensor &out, const Tensor &x, const Tensor &weight, float eps) {
     cpu::rms_norm(out.data_ptr(), x.data_ptr(), weight.data_ptr(), x.numel() / dim, dim, eps);
     return;
     GPU_CASE(gpu::rms_norm(fptr(out), fptr(x), fptr(weight), x.numel() / dim, dim, eps))
+  default:
+    unsupported_device(op);
+  }
+}
+
+void add_rms_norm(Tensor &x, const Tensor &delta, Tensor &out, const Tensor &weight, float eps) {
+  const char *op = "add_rms_norm";
+  require_f32_dense(op, "x", x);
+  require_f32_dense(op, "delta", delta);
+  require_f32_dense(op, "out", out);
+  if (weight.dtype() != DataType::FP32) fail(op, "weight must be FP32");
+  const size_t dim = weight.numel();
+  if (dim == 0 || last_dim(x) != dim) fail(op, "last dimension of x must match the weight");
+  if (delta.numel() != x.numel() || out.numel() != x.numel())
+    fail(op, "x, delta and out must have the same size");
+
+  switch (common_device(op, {&x, &delta, &out, &weight})) {
+  case Device::CPU:
+    cpu::add(x.data_ptr(), x.data_ptr(), delta.data_ptr(), x.numel());
+    cpu::rms_norm(out.data_ptr(), x.data_ptr(), weight.data_ptr(), x.numel() / dim, dim, eps);
+    return;
+    GPU_CASE(gpu::add_rms_norm(fptr(x), fptr(delta), fptr(out), fptr(weight), x.numel() / dim, dim, eps))
   default:
     unsupported_device(op);
   }
@@ -240,7 +311,7 @@ void rope(Tensor &x, size_t n_heads, size_t pos0, const nn::RoPE &table) {
 
 void kv_store(Tensor &cache, const Tensor &src, size_t start) {
   const char *op = "kv_store";
-  require_f32_dense(op, "cache", cache);
+  require_kv_dense(op, "cache", cache);
   require_f32_dense(op, "src", src);
   const size_t row = last_dim(src);
   const size_t rows = row ? src.numel() / row : 0;
@@ -250,12 +321,66 @@ void kv_store(Tensor &cache, const Tensor &src, size_t start) {
 
   switch (common_device(op, {&cache, &src})) {
   case Device::CPU:
+    if (cache.dtype() != DataType::FP32) fail(op, "the CPU path needs an FP32 cache");
     std::memcpy(cache.data_ptr() + start * row, src.data_ptr(), rows * row * sizeof(float));
     return;
+#ifdef TURBO_WITH_CUDA
   case Device::CUDA:
-    turbo::cuda::copy_device_to_device(fptr(cache) + start * row, fptr(src),
-                                       rows * row * sizeof(float));
+    if (cache.dtype() == DataType::FP16) {
+      gpu::f32_to_f16(static_cast<uint16_t *>(cache.memory_ptr()) + start * row, fptr(src), rows * row);
+    } else {
+      turbo::cuda::copy_device_to_device(fptr(cache) + start * row, fptr(src),
+                                         rows * row * sizeof(float));
+    }
     return;
+#endif
+  default:
+    unsupported_device(op);
+  }
+}
+
+void rope_kv_store(Tensor &q, const Tensor &k, const Tensor &v, Tensor &k_cache,
+                   Tensor &v_cache, size_t n_heads, size_t n_kv_heads, size_t pos0,
+                   size_t start, const nn::RoPE &table) {
+  const char *op = "rope_kv_store";
+  require_f32_dense(op, "q", q);
+  require_f32_dense(op, "k", k);
+  require_f32_dense(op, "v", v);
+  require_kv_dense(op, "k_cache", k_cache);
+  require_kv_dense(op, "v_cache", v_cache);
+  if (k_cache.dtype() != v_cache.dtype()) fail(op, "k_cache and v_cache must have the same dtype");
+  const size_t head_dim = table.get_head_dim();
+  const size_t q_row = n_heads * head_dim, kv_row = n_kv_heads * head_dim;
+  if (q_row == 0 || kv_row == 0 || last_dim(q) != q_row || last_dim(k) != kv_row ||
+      last_dim(v) != kv_row)
+    fail(op, "q must be [T, n_heads * head_dim] and k, v [T, n_kv_heads * head_dim]");
+  const size_t rows = q.numel() / q_row;
+  if (k.numel() != rows * kv_row || v.numel() != rows * kv_row) fail(op, "q, k, v row counts differ");
+  if ((start + rows) * kv_row > k_cache.numel() || (start + rows) * kv_row > v_cache.numel())
+    throw std::out_of_range("KV cache overflow: context size exceeded.");
+
+  switch (common_device(op, {&q, &k, &v, &k_cache, &v_cache})) {
+  case Device::CPU: {
+    if (k_cache.dtype() != DataType::FP32) fail(op, "the CPU path needs an FP32 cache");
+    // Copy k into the cache, then rotate the cache rows: bit-identical to
+    // rotating k first, and k itself stays untouched.
+    float *kc = k_cache.data_ptr() + start * kv_row;
+    std::memcpy(kc, k.data_ptr(), rows * kv_row * sizeof(float));
+    std::memcpy(v_cache.data_ptr() + start * kv_row, v.data_ptr(), rows * kv_row * sizeof(float));
+    cpu::rope(q.data_ptr(), rows, n_heads, head_dim, pos0, table);
+    cpu::rope(kc, rows, n_kv_heads, head_dim, pos0, table);
+    return;
+  }
+#ifdef TURBO_WITH_CUDA
+  case Device::CUDA:
+    if (pos0 + rows > table.get_max_seq_len())
+      throw std::out_of_range("Sequence position exceeds RoPE cache size (increase context size).");
+    gpu::rope_kv_store(fptr(q), fptr(k), fptr(v), k_cache.memory_ptr(), v_cache.memory_ptr(),
+                       k_cache.dtype(), rows, n_heads, n_kv_heads, head_dim, table.get_n_rot(),
+                       table.is_neox(), pos0, start, table.cos_table(Device::CUDA),
+                       table.sin_table(Device::CUDA));
+    return;
+#endif
   default:
     unsupported_device(op);
   }
@@ -266,8 +391,9 @@ void attention(Tensor &out, const Tensor &q, const Tensor &keys, const Tensor &v
   const char *op = "attention";
   require_f32_dense(op, "out", out);
   require_f32_dense(op, "q", q);
-  require_f32_dense(op, "keys", keys);
-  require_f32_dense(op, "vals", vals);
+  require_kv_dense(op, "keys", keys);
+  require_kv_dense(op, "vals", vals);
+  if (keys.dtype() != vals.dtype()) fail(op, "keys and vals must have the same dtype");
   if (p.num_kv_heads == 0 || p.num_heads % p.num_kv_heads != 0)
     fail(op, "num_heads must be a multiple of num_kv_heads");
   const size_t q_row = p.num_heads * p.head_dim;
@@ -279,11 +405,12 @@ void attention(Tensor &out, const Tensor &q, const Tensor &keys, const Tensor &v
 
   switch (common_device(op, {&out, &q, &keys, &vals})) {
   case Device::CPU:
+    if (keys.dtype() != DataType::FP32) fail(op, "the CPU path needs FP32 keys/vals");
     cpu::attention(out.data_ptr(), q.data_ptr(), keys.data_ptr(), vals.data_ptr(),
                    q.numel() / q_row, kv_len, q_pos0, key_pos0, p);
     return;
-    GPU_CASE(gpu::attention(fptr(out), fptr(q), fptr(keys), fptr(vals), q.numel() / q_row, kv_len,
-                            q_pos0, key_pos0, p))
+    GPU_CASE(gpu::attention(fptr(out), fptr(q), keys.memory_ptr(), vals.memory_ptr(), keys.dtype(),
+                            q.numel() / q_row, kv_len, q_pos0, key_pos0, p))
   default:
     unsupported_device(op);
   }

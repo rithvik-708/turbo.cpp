@@ -29,8 +29,7 @@ Tensor FeedForward::forward(const Tensor &input) {
 void FeedForward::forward_into(Tensor &out, Workspace &ws, size_t T) {
   const Tensor xn = ws.xn(T);
   Tensor gate = ws.gate(T), up = ws.up(T);
-  gate_proj.forward_into(gate, xn);
-  up_proj.forward_into(up, xn);
+  Linear::forward_shared(xn, {{&gate_proj, &gate}, {&up_proj, &up}});
   ops::swiglu(gate, gate, up); // in place: gate <- SiLU(gate) * up
   down_proj.forward_into(out, gate);
 }

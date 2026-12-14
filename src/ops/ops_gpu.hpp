@@ -20,12 +20,29 @@ namespace turbo::ops::gpu {
 void matmul_weight(const float *X, size_t M, size_t K, const uint8_t *W, DataType wtype,
                    size_t row_bytes, size_t N, float *Y);
 
+// One weight of a matmul_weights call: Y[M, N] = X · Wᵀ.
+struct WeightJob {
+  const uint8_t *W;
+  DataType wtype;
+  size_t row_bytes;
+  size_t N;
+  float *Y;
+};
+
+// Several matmuls over the same X (q/k/v, gate/up): X is converted to int8 or
+// FP16 once and reused. Results are identical to separate matmul_weight calls.
+void matmul_weights(const float *X, size_t M, size_t K, const WeightJob *jobs, size_t n_jobs);
+
 void add(float *out, const float *a, const float *b, size_t n);
 
 void add_bias(float *out, const float *bias, size_t rows, size_t n);
 
 void rms_norm(float *out, const float *x, const float *weight, size_t rows, size_t dim,
               float eps);
+
+// x += delta; out = rms_norm(x) * weight (fused residual add + norm).
+void add_rms_norm(float *x, const float *delta, float *out, const float *weight, size_t rows,
+                  size_t dim, float eps);
 
 void swiglu(float *out, const float *gate, const float *up, size_t n);
 
@@ -38,7 +55,19 @@ void embedding(float *out, const uint8_t *table, DataType t, size_t row_bytes, s
 void rope(float *x, size_t rows, size_t n_heads, size_t head_dim, size_t n_rot, bool neox,
           size_t pos0, const float *cos, const float *sin);
 
-void attention(float *out, const float *q, const float *keys, const float *vals, size_t n_q,
-               size_t kv_len, size_t q_pos0, size_t key_pos0, const AttentionParams &p);
+// Rotates q in place and stores rotated k and plain v into rows start.. of the
+// caches (elements of cache_type: FP32 or FP16). k and v are not modified.
+void rope_kv_store(float *q, const float *k, const float *v, void *k_cache, void *v_cache,
+                   DataType cache_type, size_t rows, size_t n_heads, size_t n_kv_heads,
+                   size_t head_dim, size_t n_rot, bool neox, size_t pos0, size_t start,
+                   const float *cos, const float *sin);
+
+// keys/vals: device arrays of kv_type elements (FP32 or FP16); compute is FP32.
+void attention(float *out, const float *q, const void *keys, const void *vals, DataType kv_type,
+               size_t n_q, size_t kv_len, size_t q_pos0, size_t key_pos0, const AttentionParams &p);
+
+// dst[i] = (half)src[i] for n elements (round to nearest). Used to store K/V
+// into an FP16 cache.
+void f32_to_f16(void *dst, const float *src, size_t n);
 
 } // namespace turbo::ops::gpu

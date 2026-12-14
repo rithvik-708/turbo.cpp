@@ -61,15 +61,10 @@ void MultiHeadAttention::forward_into(Tensor &out, Workspace &ws, size_t T,
   Tensor Q = ws.q(T), K = ws.k(T), V = ws.v(T), ctx = ws.ctx(T);
 
   // 1. Projections
-  q_proj.forward_into(Q, xn);
-  k_proj.forward_into(K, xn);
-  v_proj.forward_into(V, xn);
+  Linear::forward_shared(xn, {{&q_proj, &Q}, {&k_proj, &K}, {&v_proj, &V}});
 
-  // 2. RoPE on Q and K at absolute positions
-  ops::rope(Q, num_heads, position_offset, *rope);
-  ops::rope(K, num_kv_heads, position_offset, *rope);
-
-  // 3. Key/value history: the cache (appending the new rows) or just this call's K/V
+  // 2-3. RoPE on Q and K at absolute positions, and the key/value history:
+  // the cache (appending the new rows) or just this call's K/V
   const ops::AttentionParams params{num_heads, num_kv_heads, head_dim};
   if (use_cache) {
     const size_t start = static_cast<size_t>(kv_cache->get_current_seq_len());
@@ -78,11 +73,13 @@ void MultiHeadAttention::forward_into(Tensor &out, Workspace &ws, size_t T,
     }
     Tensor &kc = kv_cache->get_k_cache(layer_idx);
     Tensor &vc = kv_cache->get_v_cache(layer_idx);
-    ops::kv_store(kc, K, start);
-    ops::kv_store(vc, V, start);
+    // One fused op: rotate Q, write rotated K and V into the cache rows.
+    ops::rope_kv_store(Q, K, V, kc, vc, num_heads, num_kv_heads, position_offset, start, *rope);
     // 4. Attention over the whole history; cache row j is position j
     ops::attention(ctx, Q, kc, vc, start + T, position_offset, /*key_pos0=*/0, params);
   } else {
+    ops::rope(Q, num_heads, position_offset, *rope);
+    ops::rope(K, num_kv_heads, position_offset, *rope);
     ops::attention(ctx, Q, K, V, T, position_offset, /*key_pos0=*/position_offset, params);
   }
 

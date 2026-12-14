@@ -139,15 +139,24 @@ size_t Tensor::span_bytes() const {
 }
 
 Tensor Tensor::zeros(const vector<size_t> &shape, Device device) {
+  return zeros(shape, device, DataType::FP32);
+}
+
+Tensor Tensor::zeros(const vector<size_t> &shape, Device device, DataType dtype) {
+  if (dtype != DataType::FP32 && dtype != DataType::FP16)
+    throw std::invalid_argument("Tensor::zeros: only FP32 and FP16 are supported");
   size_t n = 1;
   for (size_t d : shape) n *= d;
-  auto st = make_shared<Storage>(n * sizeof(float), device);
+  const size_t bytes = n * get_type_size(dtype);
+  auto st = make_shared<Storage>(bytes, device);
   if (device == Device::CPU) {
-    if (n) std::memset(st->data(), 0, n * sizeof(float));
+    if (bytes) std::memset(st->data(), 0, bytes);
   } else {
-    turbo::cuda::memset_device(st->data(), 0, n * sizeof(float));
+    turbo::cuda::memset_device(st->data(), 0, bytes);
   }
-  return Tensor(st, 0, shape, compute_strides(shape));
+  Tensor t(st, 0, shape, compute_strides(shape));
+  t.dtype_ = dtype;
+  return t;
 }
 
 Tensor Tensor::to(Device device) const {

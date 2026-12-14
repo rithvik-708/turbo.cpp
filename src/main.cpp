@@ -152,6 +152,7 @@ struct Options {
   int batch = 512;
   bool verbose = false;
   bool gpu = false; // run the model on the CUDA GPU
+  bool kv_f32 = false; // keep the GPU KV cache in FP32 instead of FP16
   SamplerParams sp;
 };
 
@@ -175,6 +176,7 @@ void print_usage(const char *argv0) {
       << "      --repeat-last-n <int> window for the repetition penalty (default 64)\n"
       << "      --seed <uint64>       RNG seed (default: random)\n"
       << "      --gpu                 run on the NVIDIA GPU (needs a TURBO_CUDA=ON build)\n"
+      << "      --kv-f32              with --gpu: FP32 KV cache (default FP16: half the memory)\n"
       << "      --verbose             print model/loader details\n"
       << "  -h, --help                show this help\n\n"
       << "Examples:\n"
@@ -208,6 +210,7 @@ bool parse_args(const std::vector<std::string> &argv, Options &o) {
     else if (a == "--seed") o.sp.seed = std::stoull(need(i));
     else if (a == "--verbose") o.verbose = true;
     else if (a == "--gpu") o.gpu = true;
+    else if (a == "--kv-f32") o.kv_f32 = true;
     else if (o.model.empty() && !a.empty() && a[0] != '-') o.model = a; // legacy: positional model path
     else throw std::invalid_argument("unknown argument: " + a);
   }
@@ -293,7 +296,8 @@ int main(int argc, char **argv) {
     }
     KVCache cache(opt.ctx, static_cast<int>(model.get_num_layers()),
                   static_cast<int>(model.get_num_kv_heads()), static_cast<int>(model.get_head_dim()),
-                  model.device());
+                  model.device(),
+                  opt.gpu && !opt.kv_f32 ? DataType::FP16 : DataType::FP32);
     const double load_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_load).count();
 
@@ -315,7 +319,8 @@ int main(int argc, char **argv) {
               << " MB\n";
     if (opt.gpu) {
       std::cerr << "[turbo] device: " << cuda::get_device_info(0).name << " | weights: " << vram_mb
-                << " MB VRAM | KV cache: " << cache.size_bytes() / (1024.0 * 1024.0) << " MB\n";
+                << " MB VRAM | KV cache: " << cache.size_bytes() / (1024.0 * 1024.0) << " MB ("
+                << (cache.dtype() == DataType::FP16 ? "FP16" : "FP32") << ")\n";
     }
     if (opt.verbose) loader.print_summary();
 

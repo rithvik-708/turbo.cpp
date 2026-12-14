@@ -27,6 +27,8 @@ public:
 
     // Normalises `input` into a caller-provided buffer (may alias input).
     void forward_into(Tensor& out, const Tensor& input) const;
+    // Residual add fused with this norm: x += delta, then out = RMSNorm(x).
+    void add_forward_into(Tensor& out, Tensor& x, const Tensor& delta) const;
 
     // Moves the gain vector to `device`.
     void move_to(Device device) { weight = weight.to(device); }

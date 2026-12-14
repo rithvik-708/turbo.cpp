@@ -145,6 +145,8 @@ public:
 
   // A zero-filled FP32 tensor of `shape` on `device`.
   static Tensor zeros(const std::vector<size_t> &shape, Device device = Device::CPU);
+  // A zero-filled dense tensor of FP32 or FP16 elements (e.g. an FP16 KV cache).
+  static Tensor zeros(const std::vector<size_t> &shape, Device device, DataType dtype);
 
   // Metadata Queries
   bool is_empty() const { return storage == nullptr || storage->data() == nullptr; }

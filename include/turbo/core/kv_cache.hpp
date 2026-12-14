@@ -19,12 +19,14 @@ private:
     // Tracks how many tokens are currently in the cache
     int current_seq_len_ = 0;
     Device device_ = Device::CPU;
+    DataType dtype_ = DataType::FP32;
 
 public:
     // Allocates zeroed K and V buffers for every layer on `device`. Put it on
-    // the same device as the model.
+    // the same device as the model. dtype FP16 (GPU only) halves the memory
+    // and the bytes attention reads per token; K/V are rounded when stored.
     KVCache(int max_seq_len, int num_layers, int num_kv_heads, int head_dim,
-            Device device = Device::CPU);
+            Device device = Device::CPU, DataType dtype = DataType::FP32);
 
     // Getters for the Attention layer to update and read the cache
     Tensor& get_k_cache(int layer_idx) { return k_caches_[layer_idx]; }
@@ -33,6 +35,7 @@ public:
     int get_current_seq_len() const { return current_seq_len_; }
     int get_max_seq_len() const { return max_seq_len_; }
     Device device() const { return device_; }
+    DataType dtype() const { return dtype_; }
     // Total bytes held by the K and V buffers of all layers.
     size_t size_bytes() const;
     void increment_seq_len(int amount) { current_seq_len_ += amount; }

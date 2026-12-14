@@ -27,6 +27,10 @@ Tensor RMSNorm::forward(const Tensor &input_any) {
   return output;
 }
 
+void RMSNorm::add_forward_into(Tensor &out, Tensor &x, const Tensor &delta) const {
+  ops::add_rms_norm(x, delta, out, weight, epsilon);
+}
+
 void RMSNorm::forward_into(Tensor &out, const Tensor &input) const {
   ops::rms_norm(out, input, weight, epsilon);
 }

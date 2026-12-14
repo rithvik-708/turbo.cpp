@@ -52,10 +52,9 @@ void TransformerBlock::forward_into(Workspace &ws, size_t T, size_t position_off
   // h = x + Attention(RMSNorm(x))
   attention_norm.forward_into(xn, x);
   attention.forward_into(out, ws, T, position_offset, kv_cache, layer_idx);
-  ops::add(x, x, out);
 
-  // x = h + FFN(RMSNorm(h))
-  ffn_norm.forward_into(xn, x);
+  // x = h + FFN(RMSNorm(h)); the residual add and the norm run as one op
+  ffn_norm.add_forward_into(xn, x, out);
   ffn.forward_into(out, ws, T);
   ops::add(x, x, out);
 }

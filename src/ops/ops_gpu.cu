@@ -25,8 +25,10 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace turbo::ops::gpu {
 
@@ -34,6 +36,10 @@ namespace {
 
 constexpr int kWarp = 32;
 constexpr unsigned kFullMask = 0xffffffffu;
+
+// KV-cache elements are float or __half (Milestone 6); kernels compute in float.
+__device__ __forceinline__ float to_f(float x) { return x; }
+__device__ __forceinline__ float to_f(__half x) { return __half2float(x); }
 
 // ===========================================================================
 // Small device helpers
@@ -409,6 +415,27 @@ __global__ void rms_norm_kernel(float *out, const float *x, const float *w, int 
   for (int j = threadIdx.x; j < dim; j += blockDim.x) yr[j] = xr[j] * scale * w[j];
 }
 
+// Fused residual add + RMSNorm (Milestone 6): x += delta, then
+// out = x / rms(x) * w. One kernel and one pass over x instead of two kernels.
+// Same thread/summation layout as rms_norm_kernel, so results are bit-identical
+// to add followed by rms_norm. Each thread re-reads only the x values it wrote.
+__global__ void add_rms_norm_kernel(float *x, const float *delta, float *out, const float *w,
+                                    int dim, float eps) {
+  __shared__ float scratch[32];
+  float *xr = x + static_cast<size_t>(blockIdx.x) * dim;
+  const float *dr = delta + static_cast<size_t>(blockIdx.x) * dim;
+  float *yr = out + static_cast<size_t>(blockIdx.x) * dim;
+  float ss = 0.0f;
+  for (int j = threadIdx.x; j < dim; j += blockDim.x) {
+    const float v = xr[j] + dr[j];
+    xr[j] = v;
+    ss += v * v;
+  }
+  ss = block_sum(ss, scratch);
+  const float scale = rsqrtf(ss / dim + eps);
+  for (int j = threadIdx.x; j < dim; j += blockDim.x) yr[j] = xr[j] * scale * w[j];
+}
+
 // One block per token; each thread dequantizes whole 32-value chunks.
 template <typename Fmt>
 __global__ void embedding_kernel(float *out, const uint8_t *table, size_t row_bytes, int dim,
@@ -441,11 +468,58 @@ __global__ void rope_kernel(float *x, int rows, int n_heads, int head_dim, int h
   v[b] = x0 * s + x1 * c;
 }
 
+// Fused RoPE + KV-cache store (Milestone 6), one thread per work item over
+// three ranges laid end to end:
+//   [0, n_q)            rotate one (q row, head, pair) in place, as rope_kernel;
+//   [n_q, n_q + n_kv)   write one element of rotated k into k_cache (type T);
+//   [n_q + n_kv, +n_kv) copy one element of v into v_cache.
+// Each k element is computed from its pair partner, so k itself is not modified.
+template <class T>
+__global__ void rope_kv_store_kernel(float *q, const float *k, const float *v, T *k_cache,
+                                     T *v_cache, int rows, int n_heads, int n_kv_heads,
+                                     int head_dim, int half, bool neox, int pos0, int start,
+                                     const float *cos_t, const float *sin_t) {
+  const size_t idx = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
+  const size_t n_q = static_cast<size_t>(rows) * n_heads * half;
+  const size_t kv_row = static_cast<size_t>(n_kv_heads) * head_dim;
+  const size_t n_kv = rows * kv_row;
+  if (idx < n_q) {
+    const int i = static_cast<int>(idx % half);
+    const int h = static_cast<int>((idx / half) % n_heads);
+    const int t = static_cast<int>(idx / (static_cast<size_t>(half) * n_heads));
+    float *x = q + (static_cast<size_t>(t) * n_heads + h) * head_dim;
+    const float c = cos_t[static_cast<size_t>(pos0 + t) * half + i];
+    const float s = sin_t[static_cast<size_t>(pos0 + t) * half + i];
+    const int a = neox ? i : 2 * i, b = neox ? i + half : 2 * i + 1;
+    const float x0 = x[a], x1 = x[b];
+    x[a] = x0 * c - x1 * s;
+    x[b] = x0 * s + x1 * c;
+  } else if (idx < n_q + n_kv) {
+    const size_t e = idx - n_q;
+    const int t = static_cast<int>(e / kv_row);
+    const int d = static_cast<int>(e % head_dim);
+    const float *x = k + e - d; // start of this (row, head)
+    float val = x[d];
+    if (d < 2 * half) { // rotated dims: find the pair (a, b) that contains d
+      const int i = neox ? (d < half ? d : d - half) : d / 2;
+      const int a = neox ? i : 2 * i, b = neox ? i + half : 2 * i + 1;
+      const float c = cos_t[static_cast<size_t>(pos0 + t) * half + i];
+      const float s = sin_t[static_cast<size_t>(pos0 + t) * half + i];
+      val = d == a ? x[a] * c - x[b] * s : x[a] * s + x[b] * c;
+    }
+    k_cache[static_cast<size_t>(start) * kv_row + e] = static_cast<T>(val);
+  } else if (idx < n_q + 2 * n_kv) {
+    const size_t e = idx - n_q - n_kv;
+    v_cache[static_cast<size_t>(start) * kv_row + e] = static_cast<T>(v[e]);
+  }
+}
+
 // One block per (head, query). Scores for all visible keys live in shared
 // memory: compute them, softmax across the block, then each thread produces
 // some output dimensions. Simple, and fine for decode at moderate context;
 // a tiled (flash) kernel replaces it in Milestone 6.
-__global__ void attention_kernel(float *out, const float *q, const float *keys, const float *vals,
+template <class T>
+__global__ void attention_kernel(float *out, const float *q, const T *keys, const T *vals,
                                  int kv_len, int q_pos0, int key_pos0, int num_heads, int n_rep,
                                  int head_dim, float scale) {
   extern __shared__ float smem[]; // [head_dim] query, then [kv_len] scores
@@ -467,9 +541,9 @@ __global__ void attention_kernel(float *out, const float *q, const float *keys, 
 
   float local_max = -INFINITY;
   for (int j = threadIdx.x; j < visible; j += blockDim.x) {
-    const float *k = keys + static_cast<size_t>(j) * kv_row + kv_h * head_dim;
+    const T *k = keys + static_cast<size_t>(j) * kv_row + kv_h * head_dim;
     float dot = 0.0f;
-    for (int d = 0; d < head_dim; ++d) dot += qs[d] * k[d];
+    for (int d = 0; d < head_dim; ++d) dot += qs[d] * to_f(k[d]);
     scores[j] = dot * scale;
     local_max = fmaxf(local_max, scores[j]);
   }
@@ -487,7 +561,7 @@ __global__ void attention_kernel(float *out, const float *q, const float *keys, 
   for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
     float acc = 0.0f;
     for (int j = 0; j < visible; ++j)
-      acc += scores[j] * inv * vals[static_cast<size_t>(j) * kv_row + kv_h * head_dim + d];
+      acc += scores[j] * inv * to_f(vals[static_cast<size_t>(j) * kv_row + kv_h * head_dim + d]);
     o[d] = acc;
   }
 }
@@ -510,8 +584,9 @@ constexpr int kFlashQ = 16;      // queries per block
 constexpr int kFlashK = 32;      // keys per shared-memory tile
 constexpr int kFlashMaxDim = 128; // head_dim limit (8 threads x 16 dims)
 
-__global__ void flash_attention_kernel(float *out, const float *q, const float *keys,
-                                       const float *vals, int n_q, int kv_len, int q_pos0,
+template <class T>
+__global__ void flash_attention_kernel(float *out, const float *q, const T *keys,
+                                       const T *vals, int n_q, int kv_len, int q_pos0,
                                        int key_pos0, int num_heads, int n_rep, int head_dim,
                                        float scale) {
   extern __shared__ float smem[];
@@ -548,8 +623,8 @@ __global__ void flash_attention_kernel(float *out, const float *q, const float *
       const int j = i / head_dim, d = i % head_dim;
       const bool in = k0 + j < kv_end;
       const size_t off = static_cast<size_t>(k0 + j) * kv_row + kv_h * head_dim + d;
-      Ks[j * ld + d] = in ? keys[off] : 0.0f;
-      Vs[j * head_dim + d] = in ? vals[off] : 0.0f;
+      Ks[j * ld + d] = in ? to_f(keys[off]) : 0.0f;
+      Vs[j * head_dim + d] = in ? to_f(vals[off]) : 0.0f;
     }
     __syncthreads();
 
@@ -606,6 +681,202 @@ __global__ void flash_attention_kernel(float *out, const float *q, const float *
   }
 }
 
+// Flash-decoding: attention for ONE query per head (the decode step),
+// Milestone 6.
+//
+// The simple kernel above launches one block per query head (24 blocks for a
+// 3B model on a 20-SM GPU, so most of the GPU idles), every block re-reads its
+// KV head even though n_rep query heads share it, and one thread per key reads
+// a whole row (uncoalesced). At a 4000-token context that ran at ~37% of DRAM
+// bandwidth and was half the decode step.
+//
+// Here:
+//  - one block per (KV head, split of the context): the context is cut into
+//    `splits` ranges so there are enough blocks to fill the GPU;
+//  - the block serves all NREP query heads of its KV head, so every K/V row is
+//    read from DRAM once;
+//  - each warp walks its own contiguous key range kDecodeUnroll rows at a time.
+//    Lane l holds dims [l*DPL, l*DPL + DPL) (head_dim = 32 * DPL), so a row is
+//    one coalesced vector load per lane, and 8 rows are in flight per warp.
+//    Scores are reduced with shuffles, then folded into a per-warp online
+//    softmax (running max m, running sum l, unnormalised output acc);
+//  - the warps of a block merge through shared memory. With one split the
+//    block writes the final output; otherwise it writes its partial (o, m, l)
+//    and flash_decode_combine_kernel merges the splits.
+// Merging two partials (m1, l1, o1), (m2, l2, o2): M = max(m1, m2),
+// l = l1 e^(m1-M) + l2 e^(m2-M), o = o1 e^(m1-M) + o2 e^(m2-M); the answer is o / l.
+constexpr int kDecodeWarps = 4;
+constexpr int kDecodeUnroll = 8; // K/V rows loaded per warp per step
+
+// Loads DPL consecutive elements (DPL = 2 or 4) with one vector instruction:
+// 16 or 8 bytes of float, 8 or 4 bytes of __half.
+template <int DPL> __device__ __forceinline__ void load_dims(const float *p, float (&v)[DPL]) {
+  if constexpr (DPL == 4) {
+    const float4 t = *reinterpret_cast<const float4 *>(p);
+    v[0] = t.x, v[1] = t.y, v[2] = t.z, v[3] = t.w;
+  } else {
+    const float2 t = *reinterpret_cast<const float2 *>(p);
+    v[0] = t.x, v[1] = t.y;
+  }
+}
+template <int DPL> __device__ __forceinline__ void load_dims(const __half *p, float (&v)[DPL]) {
+  if constexpr (DPL == 4) {
+    const uint2 t = *reinterpret_cast<const uint2 *>(p);
+    const float2 a = __half22float2(*reinterpret_cast<const __half2 *>(&t.x));
+    const float2 b = __half22float2(*reinterpret_cast<const __half2 *>(&t.y));
+    v[0] = a.x, v[1] = a.y, v[2] = b.x, v[3] = b.y;
+  } else {
+    const float2 a = __half22float2(*reinterpret_cast<const __half2 *>(p));
+    v[0] = a.x, v[1] = a.y;
+  }
+}
+
+// partial (only used when gridDim.y > 1): [num_heads][splits][head_dim] outputs,
+// then [num_heads][splits][2] (m, l) pairs.
+template <int NREP, int DPL, class T>
+__global__ void __launch_bounds__(kDecodeWarps * kWarp)
+    flash_decode_kernel(float *out, float *partial, const float *q, const T *keys,
+                        const T *vals, int visible, int keys_per_block, float scale) {
+  constexpr int HD = kWarp * DPL;
+  __shared__ float sm_m[kDecodeWarps][NREP], sm_l[kDecodeWarps][NREP];
+  __shared__ float sm_o[kDecodeWarps][NREP][HD];
+
+  const int kv_h = blockIdx.x, split = blockIdx.y, splits = gridDim.y;
+  const int num_kv = gridDim.x, num_heads = num_kv * NREP;
+  const int kv_row = num_kv * HD;
+  const int warp = threadIdx.x / kWarp, lane = threadIdx.x % kWarp, d0 = lane * DPL;
+
+  // Key range of this block, then of this warp (may be empty for the last warps).
+  const int b_begin = split * keys_per_block, b_end = min(visible, b_begin + keys_per_block);
+  const int per_warp = (keys_per_block + kDecodeWarps - 1) / kDecodeWarps;
+  const int w_begin = min(b_end, b_begin + warp * per_warp), w_end = min(b_end, w_begin + per_warp);
+
+  // This lane's slice of the NREP queries, pre-multiplied by the softmax scale.
+  float qr[NREP][DPL];
+#pragma unroll
+  for (int r = 0; r < NREP; ++r) {
+    load_dims<DPL>(q + (kv_h * NREP + r) * HD + d0, qr[r]);
+#pragma unroll
+    for (int i = 0; i < DPL; ++i) qr[r][i] *= scale;
+  }
+
+  float m[NREP], l[NREP], acc[NREP][DPL];
+#pragma unroll
+  for (int r = 0; r < NREP; ++r) {
+    m[r] = -INFINITY, l[r] = 0.0f;
+#pragma unroll
+    for (int i = 0; i < DPL; ++i) acc[r][i] = 0.0f;
+  }
+
+  for (int j0 = w_begin; j0 < w_end; j0 += kDecodeUnroll) {
+    // Issue all loads first so kDecodeUnroll rows of K and V are in flight.
+    float kr[kDecodeUnroll][DPL], vr[kDecodeUnroll][DPL];
+#pragma unroll
+    for (int u = 0; u < kDecodeUnroll; ++u) {
+      if (j0 + u < w_end) {
+        const size_t off = static_cast<size_t>(j0 + u) * kv_row + kv_h * HD + d0;
+        load_dims<DPL>(keys + off, kr[u]);
+        load_dims<DPL>(vals + off, vr[u]);
+      } else {
+#pragma unroll
+        for (int i = 0; i < DPL; ++i) kr[u][i] = vr[u][i] = 0.0f;
+      }
+    }
+    // s[r][u] = q_r . k_u: partial dot over this lane's dims, then a warp sum
+    // (xor shuffles leave the total in every lane).
+    float sc[NREP][kDecodeUnroll];
+#pragma unroll
+    for (int r = 0; r < NREP; ++r)
+#pragma unroll
+      for (int u = 0; u < kDecodeUnroll; ++u) {
+        float d = 0.0f;
+#pragma unroll
+        for (int i = 0; i < DPL; ++i) d += qr[r][i] * kr[u][i];
+        sc[r][u] = d;
+      }
+#pragma unroll
+    for (int off = kWarp / 2; off > 0; off >>= 1)
+#pragma unroll
+      for (int r = 0; r < NREP; ++r)
+#pragma unroll
+        for (int u = 0; u < kDecodeUnroll; ++u) sc[r][u] += __shfl_xor_sync(kFullMask, sc[r][u], off);
+
+    // Online softmax update. Row j0 is always valid, so m_new is finite and
+    // expf(-inf - m_new) = 0 covers the first step (m = -inf).
+#pragma unroll
+    for (int r = 0; r < NREP; ++r) {
+      float m_new = m[r];
+#pragma unroll
+      for (int u = 0; u < kDecodeUnroll; ++u)
+        if (j0 + u < w_end) m_new = fmaxf(m_new, sc[r][u]);
+      const float alpha = expf(m[r] - m_new);
+      l[r] *= alpha;
+#pragma unroll
+      for (int i = 0; i < DPL; ++i) acc[r][i] *= alpha;
+#pragma unroll
+      for (int u = 0; u < kDecodeUnroll; ++u) {
+        const float p = j0 + u < w_end ? expf(sc[r][u] - m_new) : 0.0f;
+        l[r] += p;
+#pragma unroll
+        for (int i = 0; i < DPL; ++i) acc[r][i] += p * vr[u][i];
+      }
+      m[r] = m_new;
+    }
+  }
+
+  // Merge the warps of this block.
+#pragma unroll
+  for (int r = 0; r < NREP; ++r) {
+    if (lane == 0) sm_m[warp][r] = m[r], sm_l[warp][r] = l[r];
+#pragma unroll
+    for (int i = 0; i < DPL; ++i) sm_o[warp][r][d0 + i] = acc[r][i];
+  }
+  __syncthreads();
+  for (int idx = threadIdx.x; idx < NREP * HD; idx += blockDim.x) {
+    const int r = idx / HD, d = idx % HD;
+    float M = -INFINITY;
+#pragma unroll
+    for (int w = 0; w < kDecodeWarps; ++w) M = fmaxf(M, sm_m[w][r]);
+    float L = 0.0f, O = 0.0f;
+#pragma unroll
+    for (int w = 0; w < kDecodeWarps; ++w) {
+      const float wt = sm_m[w][r] == -INFINITY ? 0.0f : expf(sm_m[w][r] - M); // empty warp: weight 0
+      L += sm_l[w][r] * wt;
+      O += sm_o[w][r][d] * wt;
+    }
+    const int h = kv_h * NREP + r;
+    if (splits == 1) {
+      out[h * HD + d] = L > 0.0f ? O / L : 0.0f;
+    } else {
+      partial[(static_cast<size_t>(h) * splits + split) * HD + d] = O;
+      if (d == 0) {
+        float *ml = partial + static_cast<size_t>(num_heads) * splits * HD;
+        ml[(static_cast<size_t>(h) * splits + split) * 2] = M;
+        ml[(static_cast<size_t>(h) * splits + split) * 2 + 1] = L;
+      }
+    }
+  }
+}
+
+// Merges the `splits` partials of every query head (one block per head).
+__global__ void flash_decode_combine_kernel(float *out, const float *partial, int splits,
+                                            int num_heads, int head_dim) {
+  const int h = blockIdx.x;
+  const float *ml = partial + static_cast<size_t>(num_heads) * splits * head_dim +
+                    static_cast<size_t>(h) * splits * 2;
+  float M = -INFINITY;
+  for (int s = 0; s < splits; ++s) M = fmaxf(M, ml[2 * s]);
+  for (int d = threadIdx.x; d < head_dim; d += blockDim.x) {
+    float L = 0.0f, O = 0.0f;
+    for (int s = 0; s < splits; ++s) {
+      const float wt = ml[2 * s] == -INFINITY ? 0.0f : expf(ml[2 * s] - M);
+      L += ml[2 * s + 1] * wt;
+      O += partial[(static_cast<size_t>(h) * splits + s) * head_dim + d] * wt;
+    }
+    out[h * head_dim + d] = L > 0.0f ? O / L : 0.0f;
+  }
+}
+
 // ===========================================================================
 // Host-side helpers
 // ===========================================================================
@@ -615,7 +886,7 @@ unsigned grid_for(size_t n, int threads) {
 }
 
 [[noreturn]] void unsupported(const char *op, DataType t) {
-  throw std::runtime_error(std::string("ops::") + op + ": no GPU kernel for weight dtype " +
+  throw std::runtime_error(std::string("ops::") + op + ": no GPU kernel for dtype " +
                            std::to_string(static_cast<int>(t)));
 }
 
@@ -658,6 +929,84 @@ Scratch g_act_scratch; // quantized activations for the int8 matvec
 Scratch g_ids_scratch; // token IDs for the embedding gather
 Scratch g_x16_scratch; // FP16 activations for the GEMM path
 Scratch g_w16_scratch; // one tile of FP16-unpacked weights for the GEMM path
+Scratch g_attn_scratch; // flash-decoding partial results
+
+int sm_count() {
+  static const int n = [] {
+    int dev = 0, v = 0;
+    TURBO_CUDA_CHECK(cudaGetDevice(&dev));
+    TURBO_CUDA_CHECK(cudaDeviceGetAttribute(&v, cudaDevAttrMultiProcessorCount, dev));
+    return v;
+  }();
+  return n;
+}
+
+// TURBO_FLASH_DECODE=0 sends decode back to the simple kernel (for A/B timing).
+bool flash_decode_enabled() {
+  static const bool on = [] {
+    const char *e = std::getenv("TURBO_FLASH_DECODE");
+    return !(e && std::strcmp(e, "0") == 0);
+  }();
+  return on;
+}
+
+// Calls fn(std::integral_constant<int, R>{}) for R = n_rep in 1..8; false otherwise.
+template <class Fn> bool dispatch_rep(size_t n_rep, Fn &&fn) {
+  switch (n_rep) {
+  case 1: fn(std::integral_constant<int, 1>{}); return true;
+  case 2: fn(std::integral_constant<int, 2>{}); return true;
+  case 3: fn(std::integral_constant<int, 3>{}); return true;
+  case 4: fn(std::integral_constant<int, 4>{}); return true;
+  case 5: fn(std::integral_constant<int, 5>{}); return true;
+  case 6: fn(std::integral_constant<int, 6>{}); return true;
+  case 7: fn(std::integral_constant<int, 7>{}); return true;
+  case 8: fn(std::integral_constant<int, 8>{}); return true;
+  default: return false;
+  }
+}
+
+// Launches flash-decoding for one query; false if this shape is not supported
+// (head_dim other than 64/128, n_rep > 8, misaligned pointers, nothing visible),
+// in which case the caller uses the simple kernel.
+template <class T>
+bool flash_decode(float *out, const float *q, const T *keys, const T *vals, size_t visible,
+                  const AttentionParams &p, float scale) {
+  const size_t hd = p.head_dim, n_rep = p.num_heads / p.num_kv_heads;
+  const auto aligned = [](const void *ptr) { return reinterpret_cast<uintptr_t>(ptr) % 16 == 0; };
+  if (!flash_decode_enabled() || (hd != 64 && hd != 128) || n_rep > 8 || visible == 0 ||
+      !aligned(q) || !aligned(keys) || !aligned(vals))
+    return false;
+
+  // Enough blocks to keep ~8 blocks (32 warps) per SM busy, but at least 64
+  // keys per block so short contexts do not pay for a combine pass.
+  const size_t target_splits = std::max<size_t>(1, (8 * static_cast<size_t>(sm_count())) / p.num_kv_heads);
+  size_t keys_per_block = std::max<size_t>(64, (visible + target_splits - 1) / target_splits);
+  keys_per_block = (keys_per_block + 31) / 32 * 32;
+  const size_t splits = (visible + keys_per_block - 1) / keys_per_block;
+
+  float *partial = nullptr;
+  if (splits > 1)
+    partial = static_cast<float *>(g_attn_scratch.get(p.num_heads * splits * (hd + 2) * sizeof(float)));
+
+  const dim3 grid(static_cast<unsigned>(p.num_kv_heads), static_cast<unsigned>(splits));
+  dispatch_rep(n_rep, [&](auto rep) {
+    constexpr int R = decltype(rep)::value;
+    if (hd == 128)
+      flash_decode_kernel<R, 4, T><<<grid, kDecodeWarps * kWarp>>>(
+          out, partial, q, keys, vals, static_cast<int>(visible), static_cast<int>(keys_per_block), scale);
+    else
+      flash_decode_kernel<R, 2, T><<<grid, kDecodeWarps * kWarp>>>(
+          out, partial, q, keys, vals, static_cast<int>(visible), static_cast<int>(keys_per_block), scale);
+  });
+  TURBO_CUDA_KERNEL_CHECK();
+  if (splits > 1) {
+    flash_decode_combine_kernel<<<static_cast<unsigned>(p.num_heads), 128>>>(
+        out, partial, static_cast<int>(splits), static_cast<int>(p.num_heads), static_cast<int>(hd));
+    TURBO_CUDA_KERNEL_CHECK();
+  }
+  return true;
+}
+
 
 // Upper bound on the FP16 weight tile (elements): 64 MiB. Large matrices
 // (e.g. a 128K-row output projection) are multiplied in several tiles.
@@ -697,8 +1046,48 @@ size_t gemm_min_rows() {
 // [R, C] matrix is a column-major [C, R] one. So Yᵀ (N x M) = W (N x K, i.e.
 // the transpose of column-major [K, N]) · Xᵀ (K x M), and rows n0.. of a tile
 // land at column offset n0 of Yᵀ with leading dimension N.
-void matmul_gemm(const float *X, size_t M, size_t K, const uint8_t *W, DataType wtype,
-                 size_t row_bytes, size_t N, float *Y) {
+// The activation X[M, K] of a matmul_weights call, converted at most once into
+// each form its weights need (Milestone 6): FP16 for cuBLAS, int8 + per-chunk
+// scales for the dp4a matvec. q/k/v (and gate/up) share an input, so this
+// saves a conversion kernel per extra weight.
+class PreparedInput {
+public:
+  PreparedInput(const float *X, size_t M, size_t K) : X(X), M(M), K(K) {}
+  const float *const X;
+  const size_t M, K;
+
+  const __half *half() {
+    if (!x16_) {
+      auto *buf = static_cast<__half *>(g_x16_scratch.get(M * K * sizeof(__half)));
+      f32_to_f16_kernel<<<grid_for(M * K, 256), 256>>>(X, buf, M * K);
+      TURBO_CUDA_KERNEL_CHECK();
+      x16_ = buf;
+    }
+    return x16_;
+  }
+  // int8 values (xq) and one float scale per 32 values (xd); M == 1 only.
+  void int8(const int8_t *&xq, const float *&xd) {
+    if (!xq_) {
+      const size_t chunks = K / 32;
+      auto *q = static_cast<int8_t *>(g_act_scratch.get(K + chunks * sizeof(float)));
+      auto *d = reinterpret_cast<float *>(q + K); // K is a multiple of 32: aligned
+      quantize_q8_kernel<<<grid_for(chunks, 8), 8 * kWarp>>>(X, static_cast<int>(K), q, d);
+      TURBO_CUDA_KERNEL_CHECK();
+      xq_ = q, xd_ = d;
+    }
+    xq = xq_, xd = xd_;
+  }
+
+private:
+  const __half *x16_ = nullptr;
+  const int8_t *xq_ = nullptr;
+  const float *xd_ = nullptr;
+};
+
+void matmul_gemm(PreparedInput &in, const uint8_t *W, DataType wtype, size_t row_bytes, size_t N,
+                 float *Y) {
+  const float *X = in.X;
+  const size_t M = in.M, K = in.K;
   const float one = 1.0f, zero = 0.0f;
   const int m = static_cast<int>(M), k = static_cast<int>(K);
   if (wtype == DataType::FP32) {
@@ -710,10 +1099,7 @@ void matmul_gemm(const float *X, size_t M, size_t K, const uint8_t *W, DataType 
     return;
   }
 
-  auto *x16 = static_cast<__half *>(g_x16_scratch.get(M * K * sizeof(__half)));
-  f32_to_f16_kernel<<<grid_for(M * K, 256), 256>>>(X, x16, M * K);
-  TURBO_CUDA_KERNEL_CHECK();
-
+  const __half *x16 = in.half();
   const size_t tile = std::max<size_t>(1, std::min(N, kMaxTileElems / K));
   for (size_t n0 = 0; n0 < N; n0 += tile) {
     const size_t rows = std::min(tile, N - n0);
@@ -744,44 +1130,47 @@ void matmul_gemm(const float *X, size_t M, size_t K, const uint8_t *W, DataType 
 // Launchers
 // ===========================================================================
 
-void matmul_weight(const float *X, size_t M, size_t K, const uint8_t *W, DataType wtype,
-                   size_t row_bytes, size_t N, float *Y) {
+void matmul_weights(const float *X, size_t M, size_t K, const WeightJob *jobs, size_t n_jobs) {
   if (K % 32 != 0) throw std::runtime_error("ops::matmul_weight (GPU): K must be a multiple of 32");
   if (reinterpret_cast<uintptr_t>(X) % 16 != 0)
     throw std::runtime_error("ops::matmul_weight (GPU): activations must be 16-byte aligned");
   const dim3 block(kWarp * kWarpsPerBlock);
+  PreparedInput in(X, M, K);
 
-  if (M >= gemm_min_rows()) {
-    matmul_gemm(X, M, K, W, wtype, row_bytes, N, Y);
-    return;
+  for (size_t j = 0; j < n_jobs; ++j) {
+    const auto [W, wtype, row_bytes, N, Y] = jobs[j];
+    if (M >= gemm_min_rows()) {
+      matmul_gemm(in, W, wtype, row_bytes, N, Y);
+    } else if (M == 1 && is_quantized(wtype)) {
+      // Decode: int8 activation (prepared once), then stream the weights.
+      const int8_t *xq;
+      const float *xd;
+      in.int8(xq, xd);
+      const dim3 grid(static_cast<unsigned>((N + kWarpsPerBlock - 1) / kWarpsPerBlock));
+      dispatch_format(wtype, "matmul_weight", [&](auto fmt) {
+        using Fmt = decltype(fmt);
+        if constexpr (Fmt::kQuantized) {
+          matvec_q8_kernel<Fmt><<<grid, block>>>(xq, xd, static_cast<int>(K), W, row_bytes,
+                                                  static_cast<int>(N), Y);
+        }
+      });
+      TURBO_CUDA_KERNEL_CHECK();
+    } else {
+      const dim3 grid(static_cast<unsigned>((N + kWarpsPerBlock - 1) / kWarpsPerBlock),
+                      static_cast<unsigned>((M + kTileM - 1) / kTileM));
+      dispatch_format(wtype, "matmul_weight", [&](auto fmt) {
+        matmul_float_kernel<decltype(fmt)><<<grid, block>>>(
+            X, static_cast<int>(M), static_cast<int>(K), W, row_bytes, static_cast<int>(N), Y);
+      });
+      TURBO_CUDA_KERNEL_CHECK();
+    }
   }
+}
 
-  if (M == 1 && is_quantized(wtype)) {
-    // Decode: quantize the activation once, then stream the weights.
-    const size_t chunks = K / 32;
-    auto *xq = static_cast<int8_t *>(g_act_scratch.get(K + chunks * sizeof(float)));
-    auto *xd = reinterpret_cast<float *>(xq + K); // K is a multiple of 32: aligned
-    quantize_q8_kernel<<<grid_for(chunks, 8), 8 * kWarp>>>(X, static_cast<int>(K), xq, xd);
-    TURBO_CUDA_KERNEL_CHECK();
-    const dim3 grid(static_cast<unsigned>((N + kWarpsPerBlock - 1) / kWarpsPerBlock));
-    dispatch_format(wtype, "matmul_weight", [&](auto fmt) {
-      using Fmt = decltype(fmt);
-      if constexpr (Fmt::kQuantized) {
-        matvec_q8_kernel<Fmt><<<grid, block>>>(xq, xd, static_cast<int>(K), W, row_bytes,
-                                                static_cast<int>(N), Y);
-      }
-    });
-    TURBO_CUDA_KERNEL_CHECK();
-    return;
-  }
-
-  const dim3 grid(static_cast<unsigned>((N + kWarpsPerBlock - 1) / kWarpsPerBlock),
-                  static_cast<unsigned>((M + kTileM - 1) / kTileM));
-  dispatch_format(wtype, "matmul_weight", [&](auto fmt) {
-    matmul_float_kernel<decltype(fmt)><<<grid, block>>>(X, static_cast<int>(M), static_cast<int>(K),
-                                                        W, row_bytes, static_cast<int>(N), Y);
-  });
-  TURBO_CUDA_KERNEL_CHECK();
+void matmul_weight(const float *X, size_t M, size_t K, const uint8_t *W, DataType wtype,
+                   size_t row_bytes, size_t N, float *Y) {
+  const WeightJob job{W, wtype, row_bytes, N, Y};
+  matmul_weights(X, M, K, &job, 1);
 }
 
 void add(float *out, const float *a, const float *b, size_t n) {
@@ -800,6 +1189,13 @@ void rms_norm(float *out, const float *x, const float *weight, size_t rows, size
               float eps) {
   if (rows == 0) return;
   rms_norm_kernel<<<static_cast<unsigned>(rows), 256>>>(out, x, weight, static_cast<int>(dim), eps);
+  TURBO_CUDA_KERNEL_CHECK();
+}
+
+void add_rms_norm(float *x, const float *delta, float *out, const float *weight, size_t rows,
+                  size_t dim, float eps) {
+  if (rows == 0) return;
+  add_rms_norm_kernel<<<static_cast<unsigned>(rows), 256>>>(x, delta, out, weight, static_cast<int>(dim), eps);
   TURBO_CUDA_KERNEL_CHECK();
 }
 
@@ -832,9 +1228,33 @@ void rope(float *x, size_t rows, size_t n_heads, size_t head_dim, size_t n_rot, 
   TURBO_CUDA_KERNEL_CHECK();
 }
 
-void attention(float *out, const float *q, const float *keys, const float *vals, size_t n_q,
-               size_t kv_len, size_t q_pos0, size_t key_pos0, const AttentionParams &p) {
-  if (n_q == 0) return;
+void rope_kv_store(float *q, const float *k, const float *v, void *k_cache, void *v_cache,
+                   DataType cache_type, size_t rows, size_t n_heads, size_t n_kv_heads,
+                   size_t head_dim, size_t n_rot, bool neox, size_t pos0, size_t start,
+                   const float *cos, const float *sin) {
+  const size_t total = rows * (n_heads * (n_rot / 2) + 2 * n_kv_heads * head_dim);
+  if (total == 0) return;
+  const auto launch = [&](auto *kc, auto *vc) {
+    rope_kv_store_kernel<<<grid_for(total, 256), 256>>>(
+        q, k, v, kc, vc, static_cast<int>(rows), static_cast<int>(n_heads),
+        static_cast<int>(n_kv_heads), static_cast<int>(head_dim), static_cast<int>(n_rot / 2), neox,
+        static_cast<int>(pos0), static_cast<int>(start), cos, sin);
+  };
+  if (cache_type == DataType::FP16)
+    launch(static_cast<__half *>(k_cache), static_cast<__half *>(v_cache));
+  else if (cache_type == DataType::FP32)
+    launch(static_cast<float *>(k_cache), static_cast<float *>(v_cache));
+  else
+    unsupported("rope_kv_store", cache_type);
+  TURBO_CUDA_KERNEL_CHECK();
+}
+
+namespace {
+
+// The attention launcher for K/V elements of type T (float or __half).
+template <class T>
+void attention_impl(float *out, const float *q, const T *keys, const T *vals, size_t n_q,
+                    size_t kv_len, size_t q_pos0, size_t key_pos0, const AttentionParams &p) {
   const float scale = 1.0f / sqrtf(static_cast<float>(p.head_dim));
   if (n_q > 1 && p.head_dim <= static_cast<size_t>(kFlashMaxDim)) {
     // Prefill: tiled kernel. Shared memory: Q and K tiles (padded rows), the
@@ -842,12 +1262,17 @@ void attention(float *out, const float *q, const float *keys, const float *vals,
     const size_t hd = p.head_dim;
     const size_t smem = ((kFlashQ + kFlashK) * (hd + 1) + kFlashK * hd + kFlashQ * kFlashK) * sizeof(float);
     const dim3 grid(static_cast<unsigned>(p.num_heads), static_cast<unsigned>((n_q + kFlashQ - 1) / kFlashQ));
-    flash_attention_kernel<<<grid, 128, smem>>>(
+    flash_attention_kernel<T><<<grid, 128, smem>>>(
         out, q, keys, vals, static_cast<int>(n_q), static_cast<int>(kv_len), static_cast<int>(q_pos0),
         static_cast<int>(key_pos0), static_cast<int>(p.num_heads),
         static_cast<int>(p.num_heads / p.num_kv_heads), static_cast<int>(hd), scale);
     TURBO_CUDA_KERNEL_CHECK();
     return;
+  }
+  if (n_q == 1) {
+    // Decode: keys up to the query's own position are visible.
+    const size_t visible = q_pos0 + 1 > key_pos0 ? std::min(kv_len, q_pos0 + 1 - key_pos0) : 0;
+    if (flash_decode(out, q, keys, vals, visible, p, scale)) return;
   }
   const size_t smem = (p.head_dim + kv_len) * sizeof(float);
   // Above 48 KiB of shared memory a kernel must opt in explicitly.
@@ -861,15 +1286,40 @@ void attention(float *out, const float *q, const float *keys, const float *vals,
     if (smem > static_cast<size_t>(max_dynamic))
       throw std::runtime_error("ops::attention (GPU): context too long for the simple kernel (" +
                                std::to_string(kv_len) + " keys)");
-    TURBO_CUDA_CHECK(cudaFuncSetAttribute(attention_kernel,
+    TURBO_CUDA_CHECK(cudaFuncSetAttribute(attention_kernel<T>,
                                           cudaFuncAttributeMaxDynamicSharedMemorySize, max_dynamic));
     opted_in = static_cast<size_t>(max_dynamic);
   }
   const dim3 grid(static_cast<unsigned>(p.num_heads), static_cast<unsigned>(n_q));
-  attention_kernel<<<grid, 128, smem>>>(
+  attention_kernel<T><<<grid, 128, smem>>>(
       out, q, keys, vals, static_cast<int>(kv_len), static_cast<int>(q_pos0),
       static_cast<int>(key_pos0), static_cast<int>(p.num_heads),
       static_cast<int>(p.num_heads / p.num_kv_heads), static_cast<int>(p.head_dim), scale);
+  TURBO_CUDA_KERNEL_CHECK();
+}
+
+} // namespace
+
+void attention(float *out, const float *q, const void *keys, const void *vals, DataType kv_type,
+               size_t n_q, size_t kv_len, size_t q_pos0, size_t key_pos0, const AttentionParams &p) {
+  if (n_q == 0) return;
+  switch (kv_type) {
+  case DataType::FP32:
+    attention_impl(out, q, static_cast<const float *>(keys), static_cast<const float *>(vals), n_q,
+                   kv_len, q_pos0, key_pos0, p);
+    return;
+  case DataType::FP16:
+    attention_impl(out, q, static_cast<const __half *>(keys), static_cast<const __half *>(vals), n_q,
+                   kv_len, q_pos0, key_pos0, p);
+    return;
+  default:
+    unsupported("attention", kv_type);
+  }
+}
+
+void f32_to_f16(void *dst, const float *src, size_t n) {
+  if (n == 0) return;
+  f32_to_f16_kernel<<<grid_for(n, 256), 256>>>(src, static_cast<__half *>(dst), n);
   TURBO_CUDA_KERNEL_CHECK();
 }
 

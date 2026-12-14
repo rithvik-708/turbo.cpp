@@ -44,6 +44,16 @@ bool is_row_weight(const Tensor &w);
 // into M, so [1, T, K] and [T, K] both work.
 void matmul_weight(Tensor &out, const Tensor &x, const Tensor &w);
 
+// One product of matmul_weights(): *out = x · (*w)ᵀ.
+struct WeightProduct {
+  Tensor *out;
+  const Tensor *w;
+};
+
+// Several matmul_weight() calls that share the input x (q/k/v, gate/up). Same
+// results; on the GPU x is converted (int8 or FP16) once instead of per weight.
+void matmul_weights(const Tensor &x, const std::vector<WeightProduct> &products);
+
 // out = a + b, same shapes. out may alias a or b (residual add in place).
 void add(Tensor &out, const Tensor &a, const Tensor &b);
 
@@ -53,6 +63,11 @@ void add_bias(Tensor &out, const Tensor &bias);
 // out[r, :] = x[r, :] / sqrt(mean(x[r, :]^2) + eps) * weight. weight is FP32 [D].
 // out may alias x.
 void rms_norm(Tensor &out, const Tensor &x, const Tensor &weight, float eps);
+
+// x += delta, then out = rms_norm(x) * weight: the residual add and the next
+// norm of a transformer block in one op (one GPU kernel). Same results as
+// add(x, x, delta) followed by rms_norm(out, x, weight, eps).
+void add_rms_norm(Tensor &x, const Tensor &delta, Tensor &out, const Tensor &weight, float eps);
 
 // out = SiLU(gate) * up, element-wise. out may alias gate or up.
 void swiglu(Tensor &out, const Tensor &gate, const Tensor &up);
@@ -69,6 +84,14 @@ void rope(Tensor &x, size_t n_heads, size_t pos0, const nn::RoPE &table);
 // Copies src [T, kv_dim] into rows start .. start+T of `cache`, which holds
 // at least start+T rows of kv_dim floats (e.g. [max_seq, kv_heads, head_dim]).
 void kv_store(Tensor &cache, const Tensor &src, size_t start);
+
+// The attention step before the dot products, fused (one GPU kernel): rotates
+// q in place at positions pos0.., and writes RoPE(k) and v into rows start..
+// of k_cache / v_cache. Same cache contents and q as rope(q), rope(k),
+// kv_store(k_cache, k), kv_store(v_cache, v), but k itself stays unrotated.
+void rope_kv_store(Tensor &q, const Tensor &k, const Tensor &v, Tensor &k_cache,
+                   Tensor &v_cache, size_t n_heads, size_t n_kv_heads, size_t pos0,
+                   size_t start, const nn::RoPE &table);
 
 // Causal scaled dot-product attention with grouped-query heads.
 //   out  [n_q, num_heads * head_dim]      (overwritten)
