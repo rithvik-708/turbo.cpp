@@ -1,12 +1,7 @@
 // src/nn/attention.cpp
 #include "turbo/nn/attention.hpp"
 #include "turbo/core/kv_cache.hpp"
-#include "turbo/core/profiler.hpp"
-#include "../tensor/quant_math.hpp"
-#include <algorithm>
-#include <cmath>
-#include <cstring>
-#include <limits>
+#include "turbo/ops/ops.hpp"
 #include <stdexcept>
 #include <vector>
 
@@ -47,6 +42,47 @@ MultiHeadAttention::MultiHeadAttention(size_t embed_dim, size_t num_heads,
   }
 }
 
+WorkspaceDims MultiHeadAttention::workspace_dims() const {
+  return {embed_dim, num_heads * head_dim, num_kv_heads * head_dim, 0};
+}
+
+void MultiHeadAttention::forward_into(Tensor &out, Workspace &ws, size_t T,
+                                      size_t position_offset, KVCache *kv_cache,
+                                      int layer_idx) {
+  const bool use_cache = kv_cache != nullptr && layer_idx >= 0;
+  const Tensor xn = ws.xn(T);
+  Tensor Q = ws.q(T), K = ws.k(T), V = ws.v(T), ctx = ws.ctx(T);
+
+  // 1. Projections
+  q_proj.forward_into(Q, xn);
+  k_proj.forward_into(K, xn);
+  v_proj.forward_into(V, xn);
+
+  // 2. RoPE on Q and K at absolute positions
+  ops::rope(Q, num_heads, position_offset, *rope);
+  ops::rope(K, num_kv_heads, position_offset, *rope);
+
+  // 3. Key/value history: the cache (appending the new rows) or just this call's K/V
+  const ops::AttentionParams params{num_heads, num_kv_heads, head_dim};
+  if (use_cache) {
+    const size_t start = static_cast<size_t>(kv_cache->get_current_seq_len());
+    if (start + T > static_cast<size_t>(kv_cache->get_max_seq_len())) {
+      throw std::out_of_range("KV cache overflow: context size exceeded.");
+    }
+    Tensor &kc = kv_cache->get_k_cache(layer_idx);
+    Tensor &vc = kv_cache->get_v_cache(layer_idx);
+    ops::kv_store(kc, K, start);
+    ops::kv_store(vc, V, start);
+    // 4. Attention over the whole history; cache row j is position j
+    ops::attention(ctx, Q, kc, vc, start + T, position_offset, /*key_pos0=*/0, params);
+  } else {
+    ops::attention(ctx, Q, K, V, T, position_offset, /*key_pos0=*/position_offset, params);
+  }
+
+  // 5. Output projection
+  o_proj.forward_into(out, ctx);
+}
+
 Tensor MultiHeadAttention::forward(const Tensor &input, size_t position_offset,
                                    KVCache *kv_cache, int layer_idx) {
   const auto &in_shape = input.get_shape();
@@ -55,108 +91,21 @@ Tensor MultiHeadAttention::forward(const Tensor &input, size_t position_offset,
   }
   const size_t batch = in_shape[0];
   const size_t seq = in_shape[1];
-  const bool use_cache = kv_cache != nullptr && layer_idx >= 0;
-  if (use_cache && batch != 1) {
+  if (kv_cache != nullptr && layer_idx >= 0 && batch != 1) {
     throw std::invalid_argument("KV cache path supports batch size 1 only.");
   }
 
-  // 1. Projections -> contiguous [batch, seq, heads * head_dim]
-  Tensor Q = q_proj.forward(input).contiguous();
-  Tensor K = k_proj.forward(input).contiguous();
-  Tensor V = v_proj.forward(input).contiguous();
-
-  const size_t q_row = num_heads * head_dim;
-  const size_t kv_row = num_kv_heads * head_dim;
-  if (Q.numel() != batch * seq * q_row || K.numel() != batch * seq * kv_row ||
-      V.numel() != batch * seq * kv_row) {
-    throw std::runtime_error("Attention projection sizes do not match the head configuration.");
-  }
-  float *q = Q.data_ptr();
-  float *k = K.data_ptr();
-  const float *v = V.data_ptr();
-
-  Tensor context(std::vector<float>(batch * seq * q_row, 0.0f), {batch, seq, q_row});
-  {
-  prof::Scope p_core("attention.core");
-  // 2. RoPE on Q and K at absolute positions
-  for (size_t t = 0; t < batch * seq; ++t) {
-    const size_t pos = position_offset + (t % seq);
-    for (size_t h = 0; h < num_heads; ++h) rope->rotate(q + t * q_row + h * head_dim, pos);
-    for (size_t h = 0; h < num_kv_heads; ++h) rope->rotate(k + t * kv_row + h * head_dim, pos);
-  }
-
-  float *ctx = context.data_ptr();
-  const size_t n_rep = num_heads / num_kv_heads;
-  const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
-
+  // Run each sequence of the batch through the allocation-free path.
+  Workspace ws(workspace_dims());
+  ws.reserve(seq);
+  const Tensor x = input.contiguous();
+  Tensor output(std::vector<float>(batch * seq * embed_dim), {batch, seq, embed_dim});
   for (size_t b = 0; b < batch; ++b) {
-    // 3. Resolve the key/value history for this sequence.
-    const float *keys;
-    const float *vals;
-    size_t kv_len;
-    size_t key_pos0; // absolute position of keys[0]
-    if (use_cache) {
-      const size_t start = static_cast<size_t>(kv_cache->get_current_seq_len());
-      if (start + seq > static_cast<size_t>(kv_cache->get_max_seq_len())) {
-        throw std::out_of_range("KV cache overflow: context size exceeded.");
-      }
-      float *kc = kv_cache->get_k_cache(layer_idx).data_ptr();
-      float *vc = kv_cache->get_v_cache(layer_idx).data_ptr();
-      // cache layout: [max_seq_len, num_kv_heads, head_dim]
-      std::memcpy(kc + start * kv_row, k, seq * kv_row * sizeof(float));
-      std::memcpy(vc + start * kv_row, v, seq * kv_row * sizeof(float));
-      keys = kc;
-      vals = vc;
-      kv_len = start + seq;
-      key_pos0 = 0;
-    } else {
-      keys = k + b * seq * kv_row;
-      vals = v + b * seq * kv_row;
-      kv_len = seq;
-      key_pos0 = position_offset;
-    }
-
-    // 4. Scaled dot-product attention, parallel over (head, query)
-#pragma omp parallel
-    {
-      std::vector<float> scores(kv_len);
-#pragma omp for collapse(2) schedule(static)
-      for (size_t h = 0; h < num_heads; ++h) {
-        for (size_t s = 0; s < seq; ++s) {
-          const size_t kv_h = h / n_rep;
-          const float *qv = q + (b * seq + s) * q_row + h * head_dim;
-          const size_t q_pos = position_offset + s;
-          // Causal mask: key j is visible iff key_pos0 + j <= q_pos
-          const size_t visible = std::min(kv_len, q_pos + 1 > key_pos0 ? q_pos + 1 - key_pos0 : 0);
-
-          float max_s = -std::numeric_limits<float>::infinity();
-          for (size_t j = 0; j < visible; ++j) {
-            const float sc = turbo::vec_dot_f32(static_cast<int>(head_dim), qv,
-                                                keys + j * kv_row + kv_h * head_dim) * scale;
-            scores[j] = sc;
-            max_s = std::max(max_s, sc);
-          }
-          float sum = 0.0f;
-          for (size_t j = 0; j < visible; ++j) {
-            scores[j] = std::exp(scores[j] - max_s);
-            sum += scores[j];
-          }
-          const float inv = sum > 0.0f ? 1.0f / sum : 0.0f;
-          float *out = ctx + (b * seq + s) * q_row + h * head_dim;
-          for (size_t j = 0; j < visible; ++j) {
-            const float p = scores[j] * inv;
-            const float *vv = vals + j * kv_row + kv_h * head_dim;
-            for (size_t d = 0; d < head_dim; ++d) out[d] += p * vv[d];
-          }
-        }
-      }
-    }
+    ws.xn(seq).copy_(x.slice(0, b));
+    Tensor out_b = output.slice(0, b);
+    forward_into(out_b, ws, seq, position_offset, kv_cache, layer_idx);
   }
-
-  } // attention.core
-
-  // 5. Output projection
-  return o_proj.forward(context);
+  return output;
 }
 
 Tensor MultiHeadAttention::forward(const Tensor &input) {

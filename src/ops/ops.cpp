@@ -1,0 +1,240 @@
+// src/ops/ops.cpp
+//
+// turbo::ops entry points: validate the Tensor arguments once, then hand raw
+// pointers to the kernel for the tensors' device. Validation lives here so
+// every backend gets the same checks and the kernels stay pure math.
+#include "turbo/ops/ops.hpp"
+
+#include "ops_cpu.hpp"
+#include "turbo/core/profiler.hpp"
+#include "turbo/nn/rope.hpp"
+
+#include <cstring>
+#include <initializer_list>
+#include <stdexcept>
+#include <string>
+
+namespace turbo::ops {
+
+namespace {
+
+[[noreturn]] void fail(const char *op, const std::string &msg) {
+  throw std::invalid_argument(std::string("ops::") + op + ": " + msg);
+}
+
+// Thrown for devices whose kernels do not exist yet.
+[[noreturn]] void unsupported_device(const char *op) {
+  throw std::runtime_error(std::string("ops::") + op +
+                           ": no kernel for this device yet (CPU only until Milestone 3)");
+}
+
+// All tensors of one op call must live on the same device; returns it.
+Device common_device(const char *op, std::initializer_list<const Tensor *> ts) {
+  const Device d = (*ts.begin())->device();
+  for (const Tensor *t : ts)
+    if (t->device() != d) fail(op, "tensors are on different devices");
+  return d;
+}
+
+// Activations must be dense FP32 so kernels can index them as plain arrays.
+void require_f32_dense(const char *op, const char *name, const Tensor &t) {
+  if (t.dtype() != DataType::FP32) fail(op, std::string(name) + " must be FP32");
+  if (!t.is_contiguous()) fail(op, std::string(name) + " must be contiguous");
+}
+
+size_t last_dim(const Tensor &t) { return t.get_shape().empty() ? 0 : t.get_shape().back(); }
+
+} // namespace
+
+bool is_row_weight(const Tensor &w) {
+  const auto &shape = w.get_shape();
+  const auto &st = w.get_strides();
+  if (shape.size() != 2) return false;
+  const DataType t = w.dtype();
+  return is_quantized(t) || t == DataType::FP16 ||
+         (t == DataType::FP32 && st[0] == 1 && st[1] == shape[0] && shape[1] > 1);
+}
+
+void matmul_weight(Tensor &out, const Tensor &x, const Tensor &w) {
+  const char *op = "matmul_weight";
+  require_f32_dense(op, "x", x);
+  require_f32_dense(op, "out", out);
+  if (!is_row_weight(w)) fail(op, "weight is not a GGUF row-layout matrix");
+  const size_t K = w.get_shape()[0];
+  const size_t N = w.get_shape()[1];
+  if (last_dim(x) != K)
+    fail(op, "inner dimensions must match (got " + std::to_string(last_dim(x)) + " vs " +
+                 std::to_string(K) + ")");
+  if (K % get_block_size(w.dtype()) != 0) fail(op, "K not divisible by weight block size");
+  const size_t M = x.numel() / K;
+  if (last_dim(out) != N || out.numel() != M * N) fail(op, "output shape must be [M, N]");
+
+  switch (common_device(op, {&out, &x, &w})) {
+  case Device::CPU:
+    cpu::matmul_weight(x.data_ptr(), M, K, static_cast<const uint8_t *>(w.data_ptr_raw()),
+                       w.dtype(), row_size_bytes(w.dtype(), K), N, out.data_ptr());
+    return;
+  default:
+    unsupported_device(op);
+  }
+}
+
+void add(Tensor &out, const Tensor &a, const Tensor &b) {
+  const char *op = "add";
+  require_f32_dense(op, "out", out);
+  require_f32_dense(op, "a", a);
+  require_f32_dense(op, "b", b);
+  if (a.get_shape() != b.get_shape() || out.numel() != a.numel())
+    fail(op, "a, b and out must have the same shape");
+
+  switch (common_device(op, {&out, &a, &b})) {
+  case Device::CPU:
+    cpu::add(out.data_ptr(), a.data_ptr(), b.data_ptr(), a.numel());
+    return;
+  default:
+    unsupported_device(op);
+  }
+}
+
+void add_bias(Tensor &out, const Tensor &bias) {
+  const char *op = "add_bias";
+  require_f32_dense(op, "out", out);
+  require_f32_dense(op, "bias", bias);
+  const size_t n = bias.numel();
+  if (last_dim(out) != n) fail(op, "bias length must equal the last dimension of out");
+
+  switch (common_device(op, {&out, &bias})) {
+  case Device::CPU:
+    cpu::add_bias(out.data_ptr(), bias.data_ptr(), out.numel() / n, n);
+    return;
+  default:
+    unsupported_device(op);
+  }
+}
+
+void rms_norm(Tensor &out, const Tensor &x, const Tensor &weight, float eps) {
+  const char *op = "rms_norm";
+  require_f32_dense(op, "x", x);
+  require_f32_dense(op, "out", out);
+  if (weight.dtype() != DataType::FP32)
+    fail(op, "weight must be FP32 (found dtype " +
+                 std::to_string(static_cast<int>(weight.dtype())) + ")");
+  const size_t dim = weight.numel();
+  if (dim == 0 || last_dim(x) != dim) fail(op, "last dimension of x must match the weight");
+  if (out.numel() != x.numel()) fail(op, "out must have the same shape as x");
+
+  switch (common_device(op, {&out, &x, &weight})) {
+  case Device::CPU:
+    cpu::rms_norm(out.data_ptr(), x.data_ptr(), weight.data_ptr(), x.numel() / dim, dim, eps);
+    return;
+  default:
+    unsupported_device(op);
+  }
+}
+
+void swiglu(Tensor &out, const Tensor &gate, const Tensor &up) {
+  const char *op = "swiglu";
+  require_f32_dense(op, "gate", gate);
+  require_f32_dense(op, "up", up);
+  require_f32_dense(op, "out", out);
+  if (gate.get_shape() != up.get_shape() || out.numel() != gate.numel())
+    fail(op, "gate, up and out must have the same shape");
+
+  switch (common_device(op, {&out, &gate, &up})) {
+  case Device::CPU:
+    cpu::swiglu(out.data_ptr(), gate.data_ptr(), up.data_ptr(), gate.numel());
+    return;
+  default:
+    unsupported_device(op);
+  }
+}
+
+void embedding(Tensor &out, const Tensor &table, const std::vector<int> &ids) {
+  const char *op = "embedding";
+  require_f32_dense(op, "out", out);
+  if (table.get_shape().size() != 2) fail(op, "table must be 2-D [dim, vocab]");
+  const size_t dim = table.get_shape()[0];
+  const size_t vocab = table.get_shape()[1];
+  if (out.numel() != ids.size() * dim) fail(op, "out must be [ids.size(), dim]");
+  for (int id : ids) {
+    if (id < 0) throw std::out_of_range("Negative token ID");
+    if (static_cast<size_t>(id) >= vocab)
+      throw std::out_of_range("Token ID " + std::to_string(id) +
+                              " exceeds vocabulary size " + std::to_string(vocab));
+  }
+
+  switch (common_device(op, {&out, &table})) {
+  case Device::CPU: {
+    prof::Scope _p("embedding");
+    float *o = out.data_ptr();
+    for (size_t i = 0; i < ids.size(); ++i)
+      cpu::embedding_row(table, static_cast<size_t>(ids[i]), o + i * dim);
+    return;
+  }
+  default:
+    unsupported_device(op);
+  }
+}
+
+void rope(Tensor &x, size_t n_heads, size_t pos0, const nn::RoPE &table) {
+  const char *op = "rope";
+  require_f32_dense(op, "x", x);
+  const size_t head_dim = table.get_head_dim();
+  const size_t row = n_heads * head_dim;
+  if (row == 0 || last_dim(x) != row) fail(op, "last dimension of x must be n_heads * head_dim");
+
+  switch (common_device(op, {&x})) {
+  case Device::CPU:
+    cpu::rope(x.data_ptr(), x.numel() / row, n_heads, head_dim, pos0, table);
+    return;
+  default:
+    unsupported_device(op);
+  }
+}
+
+void kv_store(Tensor &cache, const Tensor &src, size_t start) {
+  const char *op = "kv_store";
+  require_f32_dense(op, "cache", cache);
+  require_f32_dense(op, "src", src);
+  const size_t row = last_dim(src);
+  const size_t rows = row ? src.numel() / row : 0;
+  if (row == 0 || cache.numel() % row != 0) fail(op, "cache rows must be src's row length");
+  if ((start + rows) * row > cache.numel())
+    throw std::out_of_range("KV cache overflow: context size exceeded.");
+
+  switch (common_device(op, {&cache, &src})) {
+  case Device::CPU:
+    std::memcpy(cache.data_ptr() + start * row, src.data_ptr(), rows * row * sizeof(float));
+    return;
+  default:
+    unsupported_device(op);
+  }
+}
+
+void attention(Tensor &out, const Tensor &q, const Tensor &keys, const Tensor &vals,
+               size_t kv_len, size_t q_pos0, size_t key_pos0, const AttentionParams &p) {
+  const char *op = "attention";
+  require_f32_dense(op, "out", out);
+  require_f32_dense(op, "q", q);
+  require_f32_dense(op, "keys", keys);
+  require_f32_dense(op, "vals", vals);
+  if (p.num_kv_heads == 0 || p.num_heads % p.num_kv_heads != 0)
+    fail(op, "num_heads must be a multiple of num_kv_heads");
+  const size_t q_row = p.num_heads * p.head_dim;
+  const size_t kv_row = p.num_kv_heads * p.head_dim;
+  if (q_row == 0 || q.numel() % q_row != 0) fail(op, "q rows must be num_heads * head_dim");
+  if (out.numel() != q.numel()) fail(op, "out must have the same shape as q");
+  if (keys.numel() < kv_len * kv_row || vals.numel() < kv_len * kv_row)
+    fail(op, "keys/vals hold fewer than kv_len rows");
+
+  switch (common_device(op, {&out, &q, &keys, &vals})) {
+  case Device::CPU:
+    cpu::attention(out.data_ptr(), q.data_ptr(), keys.data_ptr(), vals.data_ptr(),
+                   q.numel() / q_row, kv_len, q_pos0, key_pos0, p);
+    return;
+  default:
+    unsupported_device(op);
+  }
+}
+
+} // namespace turbo::ops

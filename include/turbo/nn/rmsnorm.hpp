@@ -25,6 +25,9 @@ public:
     // The execution contract
     Tensor forward(const Tensor& input) override;
 
+    // Normalises `input` into a caller-provided buffer (may alias input).
+    void forward_into(Tensor& out, const Tensor& input) const;
+
     // Getter for weight initialization/loading
     Tensor& get_weight() { return weight; }
     float get_epsilon() const { return epsilon; }

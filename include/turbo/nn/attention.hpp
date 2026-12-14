@@ -3,6 +3,7 @@
 #include "layer.hpp"
 #include "linear.hpp"
 #include "rope.hpp"
+#include "workspace.hpp"
 #include <memory>
 
 namespace turbo {
@@ -46,6 +47,15 @@ public:
   // history; the caller advances the cache length afterwards.
   Tensor forward(const Tensor &input, size_t position_offset,
                  KVCache *kv_cache = nullptr, int layer_idx = -1);
+
+  // Allocation-free form used by the model. Reads T rows of ws.xn(T) and
+  // writes the attention output to `out` [T, embed_dim], using ws.q/k/v/ctx
+  // as scratch. Same KV-cache semantics as forward() (batch 1).
+  void forward_into(Tensor &out, Workspace &ws, size_t T, size_t position_offset,
+                    KVCache *kv_cache, int layer_idx);
+
+  // Buffer widths this layer needs from a Workspace.
+  WorkspaceDims workspace_dims() const;
 
   Linear &get_q_proj() { return q_proj; }
   Linear &get_k_proj() { return k_proj; }

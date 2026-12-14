@@ -17,6 +17,7 @@ add_executable(tensor_test
   test_quant.cpp
   test_model.cpp
   test_sampler.cpp
+  test_ops.cpp
 )
 target_link_libraries(tensor_test PRIVATE tensor_lib gtest_main)
 

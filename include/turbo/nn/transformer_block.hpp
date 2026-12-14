@@ -36,6 +36,14 @@ public:
   Tensor forward(const Tensor &input, size_t position_offset,
                  KVCache *kv_cache = nullptr, int layer_idx = -1);
   Tensor forward(const Tensor &input) override;
+
+  // Allocation-free form used by the model: updates the residual stream
+  // ws.x(T) in place, using the rest of the workspace as scratch.
+  void forward_into(Workspace &ws, size_t T, size_t position_offset,
+                    KVCache *kv_cache, int layer_idx);
+
+  // Buffer widths this block needs from a Workspace.
+  WorkspaceDims workspace_dims();
 };
 
 } // namespace nn

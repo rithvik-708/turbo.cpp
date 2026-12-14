@@ -44,6 +44,8 @@ endif()
 # ---------------------------------------------------------------------------
 add_library(tensor_lib
   src/tensor/tensor.cpp
+  src/ops/ops.cpp
+  src/ops/ops_cpu.cpp
   src/loader/gguf_loader.cpp
   src/nn/softmax.cpp
   src/nn/linear.cpp
@@ -54,6 +56,7 @@ add_library(tensor_lib
   src/nn/attention.cpp
   src/nn/ffn.cpp
   src/nn/transformer_block.cpp
+  src/nn/workspace.cpp
   src/model/minigpt.cpp
   src/core/sampler.cpp
   src/core/generate.cpp

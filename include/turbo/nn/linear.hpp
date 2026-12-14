@@ -27,6 +27,10 @@ public:
   // The execution contract
   Tensor forward(const Tensor &input) override;
 
+  // out[.., out_features] = input[.., in_features] · W (+ bias), written into a
+  // caller-provided buffer. Used by the model's allocation-free forward pass.
+  void forward_into(Tensor &out, const Tensor &input);
+
   // Getters for testing and model loading
   Tensor &get_weight() { return weight; }
   Tensor &get_bias() { return bias; }

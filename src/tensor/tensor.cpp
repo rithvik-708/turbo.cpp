@@ -1,6 +1,7 @@
 #include "turbo/tensor/tensor.hpp"
 #include "quant_math.hpp"
 #include "turbo/core/profiler.hpp"
+#include "turbo/ops/ops.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstdlib>
@@ -84,14 +85,6 @@ template <size_t NT> struct StridedWalker {
     }
   }
 };
-
-bool ref_dot_enabled() {
-  static const bool enabled = [] {
-    const char *e = std::getenv("TURBO_REF_DOT");
-    return e != nullptr && e[0] != '\0' && e[0] != '0';
-  }();
-  return enabled;
-}
 
 } // namespace
 
@@ -380,72 +373,6 @@ static void pack_block_B(const float *B, float *packed_B, size_t k0, size_t j0,
       packed_B[idx++] = B[k * stride_B + j * inner_stride_B];
 }
 
-// Y[M, N] = X[M, K] · Wᵀ where W is stored as N rows of K elements (GGUF layout)
-// in any row-addressable format. Weights are consumed straight from their
-// (mmap'd) storage one block at a time; only the small activation matrix is
-// (re-)quantized, once per call.
-static void weight_rows_gemm(const float *X, size_t M, size_t K, const uint8_t *W,
-                             DataType wtype, size_t row_bytes, size_t N, float *Y) {
-  using namespace turbo;
-  const int Ki = static_cast<int>(K);
-
-  if (wtype == DataType::FP32 || wtype == DataType::FP16 || ref_dot_enabled()) {
-    // FP32/FP16 weights, or the scalar reference path (TURBO_REF_DOT=1):
-    // dequantize one weight row at a time into a per-thread buffer and use an
-    // exact fp32 dot product. Independent of activation quantization.
-    const bool is_f32 = wtype == DataType::FP32;
-    const bool is_f16 = wtype == DataType::FP16;
-#pragma omp parallel
-    {
-      std::vector<float> wbuf(is_f32 || is_f16 ? 0 : K);
-#pragma omp for schedule(dynamic, 16)
-      for (size_t n = 0; n < N; ++n) {
-        const uint8_t *w_row = W + n * row_bytes;
-        if (is_f32) {
-          const float *wf = reinterpret_cast<const float *>(w_row);
-          for (size_t m = 0; m < M; ++m)
-            Y[m * N + n] = vec_dot_f32(Ki, X + m * K, wf);
-        } else if (is_f16) {
-          for (size_t m = 0; m < M; ++m)
-            Y[m * N + n] = vec_dot_f16_f32(Ki, w_row, X + m * K);
-        } else {
-          dequantize_row_any(wtype, w_row, wbuf.data(), Ki);
-          for (size_t m = 0; m < M; ++m)
-            Y[m * N + n] = vec_dot_f32(Ki, X + m * K, wbuf.data());
-        }
-      }
-    }
-    return;
-  }
-
-  const QuantTraits *tr = get_quant_traits(wtype);
-  if (!tr)
-    throw std::runtime_error("matmul: unsupported weight dtype");
-  const size_t act_row_bytes = row_size_bytes(tr->act_type, K);
-  std::vector<uint8_t> xq(M * act_row_bytes);
-
-#pragma omp parallel for schedule(static) if (M > 1)
-  for (size_t m = 0; m < M; ++m)
-    tr->quantize(X + m * K, xq.data() + m * act_row_bytes, Ki);
-
-  const vec_dot_fn dot = tr->dot;
-  // Work unit = a chunk of NB weight rows (dynamic scheduling balances P/E
-  // cores). Within a chunk the activation row stays in L1 while it is dotted
-  // against all NB weight rows, which stay in L2 across the M loop.
-  constexpr size_t NB = 16;
-  const size_t n_chunks = (N + NB - 1) / NB;
-#pragma omp parallel for schedule(dynamic, 1)
-  for (size_t c = 0; c < n_chunks; ++c) {
-    const size_t n0 = c * NB, n1 = std::min(N, n0 + NB);
-    for (size_t m = 0; m < M; ++m) {
-      const uint8_t *x_row = xq.data() + m * act_row_bytes;
-      float *y_row = Y + m * N;
-      for (size_t n = n0; n < n1; ++n)
-        y_row[n] = dot(Ki, W + n * row_bytes, x_row);
-    }
-  }
-}
-
 Tensor Tensor::matmul(const Tensor &other) const {
   if (this->shape.size() < 2 || other.shape.size() < 2) {
     throw invalid_argument("matmul requires at least 2D tensors");
@@ -454,36 +381,15 @@ Tensor Tensor::matmul(const Tensor &other) const {
 
   // ---- Weight-row path: other is a 2-D weight [K, N] whose memory is N rows
   //      of K elements (all quantized types, and GGUF FP32/FP16 weights). ----
-  const bool rows_layout =
-      other.shape.size() == 2 &&
-      (is_quantized(other.dtype_) || other.dtype_ == DataType::FP16 ||
-       (other.dtype_ == DataType::FP32 && other.strides[0] == 1 &&
-        other.strides[1] == other.shape[0] && other.shape[1] > 1));
-  if (dtype_ == DataType::FP32 && rows_layout) {
-    turbo::prof::Scope _p("matmul.weights");
-    const size_t K = shape[rank - 1];
-    const size_t W_K = other.shape[0];
+  if (dtype_ == DataType::FP32 && turbo::ops::is_row_weight(other)) {
     const size_t W_N = other.shape[1];
-    if (K != W_K) {
-      throw invalid_argument("matmul: inner dimensions must match (got " +
-                             std::to_string(K) + " vs " + std::to_string(W_K) + ")");
-    }
-    if (K % get_block_size(other.dtype_) != 0) {
-      throw invalid_argument("matmul: K not divisible by weight block size");
-    }
-    size_t M = 1;
-    for (size_t i = 0; i < rank - 1; ++i)
-      M *= shape[i];
-
-    Tensor X = contiguous();
     std::vector<size_t> result_shape(shape.begin(), shape.end() - 1);
     result_shape.push_back(W_N);
+    size_t M = 1;
+    for (size_t i = 0; i + 1 < rank; ++i)
+      M *= shape[i];
     Tensor result(std::vector<float>(M * W_N), result_shape);
-
-    const size_t elem_bytes = other.dtype_ == DataType::FP32 ? 4 : (other.dtype_ == DataType::FP16 ? 2 : 0);
-    const uint8_t *W = other.storage->data() + other.offset * elem_bytes;
-    weight_rows_gemm(X.data_ptr(), M, K, W, other.dtype_, row_size_bytes(other.dtype_, K),
-                     W_N, result.data_ptr());
+    turbo::ops::matmul_weight(result, contiguous(), other);
     return result;
   }
 

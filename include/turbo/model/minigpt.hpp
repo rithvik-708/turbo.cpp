@@ -4,6 +4,7 @@
 #include "../nn/rmsnorm.hpp"
 #include "../nn/rope.hpp"
 #include "../nn/transformer_block.hpp"
+#include "../nn/workspace.hpp"
 #include "../tensor/tensor.hpp"
 #include <memory>
 #include <vector>
@@ -31,7 +32,15 @@ private:
   size_t vocab_size_ = 0;
   size_t max_seq_len_ = 0;
 
-  Tensor run_layers(const Tensor &token_ids, KVCache *kv_cache);
+  // Activation buffers reused by every forward call (see nn::Workspace).
+  std::unique_ptr<nn::Workspace> ws_;
+
+  // Embedding -> blocks -> final norm for `ids`; the normalised hidden states
+  // are left in ws_->xn(ids.size()).
+  void run_layers(const std::vector<int> &ids, KVCache *kv_cache);
+  // Projects `rows` hidden states [n, hidden] to logits of shape out_shape.
+  Tensor project_logits(const Tensor &rows, std::vector<size_t> out_shape);
+  static std::vector<int> tensor_to_ids(const Tensor &token_ids);
 
 public:
   // Legacy constructor: randomly-shaped zero model (tests / demos)

@@ -14,9 +14,6 @@ bool arch_uses_neox_rope(const std::string &arch) {
          arch == "gemma2";
 }
 
-Tensor ids_to_tensor(const std::vector<int> &ids) {
-  return Tensor(std::vector<float>(ids.begin(), ids.end()), {ids.size()});
-}
 } // namespace
 
 MiniGPT::MiniGPT(size_t vocab_size, size_t hidden_dim, size_t num_layers,
@@ -75,30 +72,66 @@ MiniGPT::MiniGPT(GGUFLoader &loader, size_t n_ctx, bool verbose)
   }
 }
 
-Tensor MiniGPT::run_layers(const Tensor &token_ids, KVCache *kv_cache) {
-  Tensor x = tok_emb.forward(token_ids).unsqueeze(0); // [1, seq, hidden]
+std::vector<int> MiniGPT::tensor_to_ids(const Tensor &token_ids) {
+  if (token_ids.rank() != 1) {
+    throw std::invalid_argument("MiniGPT expects a 1D tensor of token IDs.");
+  }
+  const size_t n = token_ids.get_shape()[0];
+  std::vector<int> ids(n);
+  for (size_t i = 0; i < n; ++i) {
+    const float id = token_ids.at({i});
+    if (id < 0) throw std::out_of_range("Negative token ID");
+    ids[i] = static_cast<int>(id);
+  }
+  return ids;
+}
+
+void MiniGPT::run_layers(const std::vector<int> &ids, KVCache *kv_cache) {
+  const size_t T = ids.size();
+  if (T == 0) throw std::invalid_argument("MiniGPT: empty token sequence");
+  if (!ws_) {
+    if (blocks.empty()) throw std::runtime_error("MiniGPT: model has no layers");
+    ws_ = std::make_unique<nn::Workspace>(blocks.front().workspace_dims());
+  }
+  ws_->reserve(T); // allocates only the first time a chunk this large is seen
+
+  Tensor x = ws_->x(T);
+  tok_emb.forward_into(x, ids);
   const size_t pos_offset = kv_cache ? static_cast<size_t>(kv_cache->get_current_seq_len()) : 0;
   for (size_t i = 0; i < blocks.size(); ++i) {
-    x = blocks[i].forward(x, pos_offset, kv_cache, static_cast<int>(i));
+    blocks[i].forward_into(*ws_, T, pos_offset, kv_cache, static_cast<int>(i));
   }
-  return norm.forward(x);
+  Tensor xn = ws_->xn(T);
+  norm.forward_into(xn, x);
+}
+
+Tensor MiniGPT::project_logits(const Tensor &rows, std::vector<size_t> out_shape) {
+  // Logits are returned to the caller, so they get their own buffer rather
+  // than a workspace one that the next forward call would overwrite.
+  size_t n = 1;
+  for (size_t d : out_shape) n *= d;
+  Tensor logits(std::vector<float>(n), std::move(out_shape));
+  lm_head.forward_into(logits, rows);
+  return logits;
 }
 
 Tensor MiniGPT::forward(const Tensor &token_ids, KVCache *kv_cache) {
-  Tensor x = run_layers(token_ids, kv_cache);
-  const size_t seq_len = x.get_shape()[1];
-  // Only the last position's logits are needed to sample the next token, so
-  // the (large) vocabulary projection runs on a single row.
-  Tensor last = x.slice(1, seq_len - 1, seq_len).contiguous();
-  return lm_head.forward(last);
+  return forward(tensor_to_ids(token_ids), kv_cache);
 }
 
 Tensor MiniGPT::forward(const std::vector<int> &ids, KVCache *kv_cache) {
-  return forward(ids_to_tensor(ids), kv_cache);
+  run_layers(ids, kv_cache);
+  const size_t T = ids.size();
+  // Only the last position's logits are needed to sample the next token, so
+  // the (large) vocabulary projection runs on a single row.
+  const Tensor last = ws_->xn(T).slice(0, T - 1, T);
+  return project_logits(last, {1, 1, lm_head.get_out_features()});
 }
 
 Tensor MiniGPT::forward_all(const std::vector<int> &ids, KVCache *kv_cache) {
-  return lm_head.forward(run_layers(ids_to_tensor(ids), kv_cache));
+  run_layers(ids, kv_cache);
+  const size_t T = ids.size();
+  return project_logits(ws_->xn(T), {1, T, lm_head.get_out_features()});
 }
 
 } // namespace turbo
