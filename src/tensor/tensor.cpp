@@ -703,6 +703,18 @@ void Tensor::copy_(const Tensor &src) {
     turbo::cuda::copy_device_to_device(memory_ptr(), src.memory_ptr(), n * sizeof(float));
     return;
   }
+  // Dense copies across devices (e.g. the hidden state crossing from the CPU
+  // layers to the GPU layers in a partially offloaded model).
+  if (device() != src.device() && is_contiguous() && src.is_contiguous()) {
+    if (src.device() == Device::CPU && device() == Device::CUDA) {
+      turbo::cuda::copy_host_to_device(memory_ptr(), src.memory_ptr(), n * sizeof(float));
+      return;
+    }
+    if (src.device() == Device::CUDA && device() == Device::CPU) {
+      turbo::cuda::copy_device_to_host(memory_ptr(), src.memory_ptr(), n * sizeof(float));
+      return;
+    }
+  }
   require_host("copy_");
   src.require_host("copy_");
   float *dst = reinterpret_cast<float *>(storage->data());

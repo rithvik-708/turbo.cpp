@@ -10,6 +10,7 @@
 #include "turbo/cuda/device.hpp"
 #include "turbo/nn/rope.hpp"
 
+#include <algorithm>
 #include <cstring>
 #include <initializer_list>
 #include <stdexcept>
@@ -379,6 +380,53 @@ void rope_kv_store(Tensor &q, const Tensor &k, const Tensor &v, Tensor &k_cache,
                        k_cache.dtype(), rows, n_heads, n_kv_heads, head_dim, table.get_n_rot(),
                        table.is_neox(), pos0, start, table.cos_table(Device::CUDA),
                        table.sin_table(Device::CUDA));
+    return;
+#endif
+  default:
+    unsupported_device(op);
+  }
+}
+
+void repeat_penalty(Tensor &logits, const std::vector<int> &ids, float penalty) {
+  const char *op = "repeat_penalty";
+  require_f32_dense(op, "logits", logits);
+  const size_t vocab = logits.numel();
+  switch (common_device(op, {&logits})) {
+  case Device::CPU: {
+    float *l = logits.data_ptr();
+    for (int t : ids) {
+      if (t < 0 || static_cast<size_t>(t) >= vocab) continue;
+      l[t] = l[t] > 0.0f ? l[t] / penalty : l[t] * penalty;
+    }
+    return;
+  }
+    GPU_CASE(gpu::repeat_penalty(fptr(logits), vocab, ids.data(), ids.size(), penalty))
+  default:
+    unsupported_device(op);
+  }
+}
+
+void top_k(const Tensor &logits, size_t k, std::vector<int> &idx, std::vector<float> &vals) {
+  const char *op = "top_k";
+  require_f32_dense(op, "logits", logits);
+  const size_t n = logits.numel();
+  if (k == 0 || k > n) fail(op, "k must be in [1, vocab]");
+  idx.resize(k);
+  vals.resize(k);
+  switch (common_device(op, {&logits})) {
+  case Device::CPU: {
+    const float *l = logits.data_ptr();
+    std::vector<int> order(n);
+    for (size_t i = 0; i < n; ++i) order[i] = static_cast<int>(i);
+    std::partial_sort(order.begin(), order.begin() + static_cast<long>(k), order.end(),
+                      [&](int a, int b) { return l[a] > l[b] || (l[a] == l[b] && a < b); });
+    for (size_t i = 0; i < k; ++i) idx[i] = order[i], vals[i] = l[order[i]];
+    return;
+  }
+#ifdef TURBO_WITH_CUDA
+  case Device::CUDA:
+    if (k > kMaxTopK) fail(op, "k > kMaxTopK on the GPU");
+    gpu::top_k(fptr(logits), n, k, idx.data(), vals.data());
     return;
 #endif
   default:

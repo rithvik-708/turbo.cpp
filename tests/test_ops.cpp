@@ -205,6 +205,25 @@ TEST(Ops, MatmulWeightsEqualsSeparateCalls) {
   for (size_t i = 0; i < a2.numel(); ++i) EXPECT_EQ(b2.data_ptr()[i], a2.data_ptr()[i]);
 }
 
+// Milestone 7 sampling helpers.
+TEST(Ops, TopKSortedWithLowerIndexOnTies) {
+  Tensor l = make({1.0f, 5.0f, 3.0f, 5.0f, -2.0f, 3.0f}, {6});
+  std::vector<int> idx;
+  std::vector<float> vals;
+  ops::top_k(l, 4, idx, vals);
+  EXPECT_EQ(idx, (std::vector<int>{1, 3, 2, 5}));
+  EXPECT_EQ(vals, (std::vector<float>{5.0f, 5.0f, 3.0f, 3.0f}));
+  EXPECT_THROW(ops::top_k(l, 7, idx, vals), std::invalid_argument);
+}
+
+TEST(Ops, RepeatPenaltyDividesPositiveMultipliesNegative) {
+  Tensor l = make({2.0f, -2.0f, 4.0f}, {3});
+  ops::repeat_penalty(l, {0, 1, 7}, 2.0f); // 7 is out of range: ignored
+  EXPECT_EQ(l.data_ptr()[0], 1.0f);
+  EXPECT_EQ(l.data_ptr()[1], -4.0f);
+  EXPECT_EQ(l.data_ptr()[2], 4.0f);
+}
+
 TEST(Workspace, ReserveOnlyGrows) {
   nn::Workspace ws({/*hidden*/ 16, /*q*/ 16, /*kv*/ 8, /*ffn*/ 32});
   ws.reserve(8);

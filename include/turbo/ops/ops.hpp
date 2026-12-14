@@ -85,6 +85,21 @@ void rope(Tensor &x, size_t n_heads, size_t pos0, const nn::RoPE &table);
 // at least start+T rows of kv_dim floats (e.g. [max_seq, kv_heads, head_dim]).
 void kv_store(Tensor &cache, const Tensor &src, size_t start);
 
+// Sampling helpers (Milestone 7), for logits of one position (any shape,
+// numel() = vocab) on either device.
+//
+// Repetition penalty in place for each id in `ids` (unique, host array):
+// positive logits are divided by `penalty`, negative ones multiplied.
+void repeat_penalty(Tensor &logits, const std::vector<int> &ids, float penalty);
+
+// The largest k on the GPU path.
+constexpr size_t kMaxTopK = 128;
+
+// The k largest logits, sorted descending (ties: lower index first), as host
+// vectors of token ids and values. On the GPU only these k pairs are copied
+// back. 1 <= k <= vocab (and k <= kMaxTopK for a GPU tensor).
+void top_k(const Tensor &logits, size_t k, std::vector<int> &idx, std::vector<float> &vals);
+
 // The attention step before the dot products, fused (one GPU kernel): rotates
 // q in place at positions pos0.., and writes RoPE(k) and v into rows start..
 // of k_cache / v_cache. Same cache contents and q as rope(q), rope(k),

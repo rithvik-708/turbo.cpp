@@ -66,6 +66,14 @@ void rope_kv_store(float *q, const float *k, const float *v, void *k_cache, void
 void attention(float *out, const float *q, const void *keys, const void *vals, DataType kv_type,
                size_t n_q, size_t kv_len, size_t q_pos0, size_t key_pos0, const AttentionParams &p);
 
+// logits[ids[i]] penalised in place (divide if > 0, else multiply). `ids` is a
+// HOST array of unique token ids; out-of-range ids are ignored.
+void repeat_penalty(float *logits, size_t vocab, const int *ids, size_t n_ids, float penalty);
+
+// The k largest of logits[0..n), sorted descending (ties: lower index first),
+// written to HOST arrays idx/vals. 1 <= k <= min(n, ops::kMaxTopK).
+void top_k(const float *logits, size_t n, size_t k, int *idx, float *vals);
+
 // dst[i] = (half)src[i] for n elements (round to nearest). Used to store K/V
 // into an FP16 cache.
 void f32_to_f16(void *dst, const float *src, size_t n);

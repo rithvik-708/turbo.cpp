@@ -88,6 +88,7 @@ TEST(Cuda, ErrorsBecomeExceptions) {
 
 #include "../src/tensor/quant_math.hpp"
 #include "turbo/core/kv_cache.hpp"
+#include "turbo/core/sampler.hpp"
 #include "turbo/nn/rope.hpp"
 #include "turbo/nn/workspace.hpp"
 #include "turbo/ops/ops.hpp"
@@ -361,6 +362,56 @@ TEST(CudaOps, FusedOpsMatchCpu) {
       expect_close(back(gkc), host(ckc), 1e-6, tol, what);
       expect_close(back(gvc), host(cvc), 1e-6, tol, what);
     }
+}
+
+// GPU top-k / penalty match the CPU exactly, across one-stage and multi-stage
+// sizes, k up to the limit, and heavy ties (ordering by lower index).
+TEST(CudaSampling, TopKAndPenaltyMatchCpu) {
+  SKIP_WITHOUT_GPU();
+  for (size_t n : {size_t{100}, size_t{5000}, size_t{128256}, size_t{600000}}) {
+    auto v = random_floats(n, 80 + static_cast<unsigned>(n % 97));
+    for (size_t i = 0; i < n; i += 7) v[i] = 0.5f; // many exact ties
+    Tensor c(v, {n});
+    Tensor g = c.to(Device::CUDA);
+    for (size_t k : {size_t{1}, size_t{40}, std::min<size_t>(n, 128)}) {
+      std::vector<int> ci, gi;
+      std::vector<float> cv, gv;
+      ops::top_k(c, k, ci, cv);
+      ops::top_k(g, k, gi, gv);
+      EXPECT_EQ(gi, ci) << "n=" << n << " k=" << k;
+      EXPECT_EQ(gv, cv) << "n=" << n << " k=" << k;
+    }
+    const std::vector<int> ids = {0, 3, 7, static_cast<int>(n - 1), -5};
+    ops::repeat_penalty(c, ids, 1.3f);
+    ops::repeat_penalty(g, ids, 1.3f);
+    expect_close(host(g), host(c), 0, 0, "repeat_penalty");
+  }
+  std::vector<int> idx;
+  std::vector<float> vals;
+  Tensor big = Tensor::zeros({1000}, Device::CUDA);
+  EXPECT_THROW(ops::top_k(big, 129, idx, vals), std::invalid_argument); // > kMaxTopK on the GPU
+}
+
+// A seeded sampler draws the same tokens from GPU logits (top-k on the GPU)
+// as from the same logits on the CPU, for greedy and stochastic settings.
+TEST(CudaSampling, SamplerGivesSameTokensOnGpu) {
+  SKIP_WITHOUT_GPU();
+  const size_t V = 32000;
+  std::vector<int> history;
+  for (int i = 0; i < 80; ++i) history.push_back(i * 131 % static_cast<int>(V));
+  for (float temp : {0.0f, 0.8f, 1.5f}) {
+    SamplerParams p;
+    p.temperature = temp;
+    p.seed = 1234;
+    Sampler on_cpu(p), on_gpu(p);
+    for (unsigned step = 0; step < 40; ++step) {
+      auto l = random_floats(V, 500 + step);
+      for (float &x : l) x *= 6.0f;
+      Tensor g = Tensor(l, {V}).to(Device::CUDA);
+      EXPECT_EQ(on_gpu.sample(g, history), on_cpu.sample(l.data(), V, history))
+          << "temp " << temp << " step " << step;
+    }
+  }
 }
 
 struct FormatCase {

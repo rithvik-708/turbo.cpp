@@ -24,6 +24,7 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
@@ -877,6 +878,102 @@ __global__ void flash_decode_combine_kernel(float *out, const float *partial, in
   }
 }
 
+// ---------------------------------------------------------------------------
+// Sampling on the GPU (Milestone 7): instead of copying all vocab logits
+// (0.5 MB for 128k tokens) to the CPU and sorting there, apply the repetition
+// penalty in place and select the top-k on the GPU; only k (index, logit)
+// pairs come back, and the CPU finishes (temperature, softmax, top-p, RNG).
+
+// CTRL-style penalty for each (unique) id: divide positive logits, multiply
+// negative ones. Same arithmetic as Sampler on the CPU.
+__global__ void repeat_penalty_kernel(float *logits, const int *ids, int n_ids, int vocab,
+                                      float penalty) {
+  const int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= n_ids) return;
+  const int t = ids[i];
+  if (t < 0 || t >= vocab) return;
+  const float l = logits[t];
+  logits[t] = l > 0.0f ? l / penalty : l * penalty;
+}
+
+constexpr int kTopKThreads = 256;
+constexpr int kTopKChunk = 4096; // entries per block: 16 KiB of values + 16 KiB of indices
+
+// (v, i) ranks before (bv, bi): larger value first, then the lower index, so
+// the order is deterministic and matches the CPU's first-max-wins argmax.
+__device__ __forceinline__ bool topk_before(float v, int i, float bv, int bi) {
+  return v > bv || (v == bv && i < bi);
+}
+
+// One stage of top-k: block b takes entries [b*kTopKChunk, ...) of vals
+// (with indices idx_in, or the positions themselves when idx_in is null) and
+// writes its k best, sorted, to out_v/out_i[b*k ...]. It runs k rounds of a
+// block-wide argmax in shared memory; each thread caches the best of its own
+// slots and rescans them only when its candidate is taken. Padding slots hold
+// (-inf, INT_MAX) and so rank after every real entry.
+__global__ void __launch_bounds__(kTopKThreads)
+    topk_kernel(const float *vals, const int *idx_in, int n, int k, float *out_v, int *out_i) {
+  __shared__ float sv[kTopKChunk];
+  __shared__ int si[kTopKChunk];
+  __shared__ float wv[kTopKThreads / kWarp];
+  __shared__ int wi[kTopKThreads / kWarp], wj[kTopKThreads / kWarp];
+  __shared__ int win_slot;
+
+  const int tid = threadIdx.x, lane = tid % kWarp, warp = tid / kWarp;
+  const int base = blockIdx.x * kTopKChunk;
+  const int count = min(kTopKChunk, n - base);
+  for (int j = tid; j < kTopKChunk; j += kTopKThreads) {
+    const bool in = j < count;
+    sv[j] = in ? vals[base + j] : -INFINITY;
+    si[j] = in ? (idx_in ? idx_in[base + j] : base + j) : INT_MAX;
+  }
+  __syncthreads();
+
+  // Best of this thread's slots tid, tid + 256, ...
+  float bv = -INFINITY;
+  int bi = INT_MAX, bj = tid;
+  const auto rescan = [&] {
+    bv = -INFINITY, bi = INT_MAX, bj = tid;
+    for (int j = tid; j < kTopKChunk; j += kTopKThreads)
+      if (topk_before(sv[j], si[j], bv, bi)) bv = sv[j], bi = si[j], bj = j;
+  };
+  rescan();
+
+  for (int r = 0; r < k; ++r) {
+    // Warp argmax (xor shuffles: every lane ends with the warp's best) ...
+    float v = bv;
+    int i = bi, j = bj;
+    for (int off = kWarp / 2; off > 0; off >>= 1) {
+      const float ov = __shfl_xor_sync(kFullMask, v, off);
+      const int oi = __shfl_xor_sync(kFullMask, i, off), oj = __shfl_xor_sync(kFullMask, j, off);
+      if (topk_before(ov, oi, v, i)) v = ov, i = oi, j = oj;
+    }
+    if (lane == 0) wv[warp] = v, wi[warp] = i, wj[warp] = j;
+    __syncthreads();
+    // ... then across the warps, by warp 0.
+    if (warp == 0) {
+      const int n_warps = kTopKThreads / kWarp;
+      v = lane < n_warps ? wv[lane] : -INFINITY;
+      i = lane < n_warps ? wi[lane] : INT_MAX;
+      j = lane < n_warps ? wj[lane] : 0;
+      for (int off = kWarp / 2; off > 0; off >>= 1) {
+        const float ov = __shfl_xor_sync(kFullMask, v, off);
+        const int oi = __shfl_xor_sync(kFullMask, i, off), oj = __shfl_xor_sync(kFullMask, j, off);
+        if (topk_before(ov, oi, v, i)) v = ov, i = oi, j = oj;
+      }
+      if (lane == 0) {
+        out_v[blockIdx.x * k + r] = v;
+        out_i[blockIdx.x * k + r] = i;
+        sv[j] = -INFINITY; // taken: drop it from later rounds
+        si[j] = INT_MAX;
+        win_slot = j;
+      }
+    }
+    __syncthreads();
+    if (win_slot % kTopKThreads == tid) rescan(); // only the owner of the taken slot
+  }
+}
+
 // ===========================================================================
 // Host-side helpers
 // ===========================================================================
@@ -930,6 +1027,7 @@ Scratch g_ids_scratch; // token IDs for the embedding gather
 Scratch g_x16_scratch; // FP16 activations for the GEMM path
 Scratch g_w16_scratch; // one tile of FP16-unpacked weights for the GEMM path
 Scratch g_attn_scratch; // flash-decoding partial results
+Scratch g_topk_scratch; // top-k stage buffers and penalised token ids
 
 int sm_count() {
   static const int n = [] {
@@ -1315,6 +1413,43 @@ void attention(float *out, const float *q, const void *keys, const void *vals, D
   default:
     unsupported("attention", kv_type);
   }
+}
+
+void repeat_penalty(float *logits, size_t vocab, const int *ids, size_t n_ids, float penalty) {
+  if (n_ids == 0) return;
+  int *d_ids = static_cast<int *>(g_ids_scratch.get(n_ids * sizeof(int)));
+  turbo::cuda::copy_host_to_device(d_ids, ids, n_ids * sizeof(int));
+  repeat_penalty_kernel<<<static_cast<unsigned>((n_ids + 127) / 128), 128>>>(
+      logits, d_ids, static_cast<int>(n_ids), static_cast<int>(vocab), penalty);
+  TURBO_CUDA_KERNEL_CHECK();
+}
+
+void top_k(const float *logits, size_t n, size_t k, int *idx, float *vals) {
+  if (k == 0 || k > kMaxTopK || k > n)
+    throw std::runtime_error("ops::top_k (GPU): need 1 <= k <= min(n, " + std::to_string(kMaxTopK) + ")");
+  // Two ping-pong buffers of (value, index) candidates. A stage of `blocks`
+  // blocks shrinks `cur_n` entries to blocks * k; repeat until one block.
+  const size_t blocks0 = (n + kTopKChunk - 1) / kTopKChunk;
+  const size_t cap = blocks0 * k;
+  char *buf = static_cast<char *>(g_topk_scratch.get(2 * cap * (sizeof(float) + sizeof(int))));
+  float *v[2] = {reinterpret_cast<float *>(buf), reinterpret_cast<float *>(buf) + cap};
+  int *ix[2] = {reinterpret_cast<int *>(v[1] + cap), reinterpret_cast<int *>(v[1] + cap) + cap};
+
+  const float *cur_v = logits;
+  const int *cur_i = nullptr; // positions
+  size_t cur_n = n;
+  int out = 0;
+  while (true) {
+    const size_t blocks = (cur_n + kTopKChunk - 1) / kTopKChunk;
+    topk_kernel<<<static_cast<unsigned>(blocks), kTopKThreads>>>(
+        cur_v, cur_i, static_cast<int>(cur_n), static_cast<int>(k), v[out], ix[out]);
+    TURBO_CUDA_KERNEL_CHECK();
+    if (blocks == 1) break;
+    cur_v = v[out], cur_i = ix[out], cur_n = blocks * k;
+    out ^= 1;
+  }
+  turbo::cuda::copy_device_to_host(vals, v[out], k * sizeof(float));
+  turbo::cuda::copy_device_to_host(idx, ix[out], k * sizeof(int));
 }
 
 void f32_to_f16(void *dst, const float *src, size_t n) {
