@@ -20,6 +20,10 @@ add_executable(tensor_test
 )
 target_link_libraries(tensor_test PRIVATE tensor_lib gtest_main)
 
+if(TURBO_CUDA)
+  target_sources(tensor_test PRIVATE test_cuda.cpp)
+endif()
+
 include(GoogleTest)
 # Tests that load dummy_model.gguf resolve it relative to the source tree.
 gtest_discover_tests(tensor_test WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})

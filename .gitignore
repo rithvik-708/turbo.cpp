@@ -58,3 +58,5 @@ input.txt
 /prompt.md
 # Native Windows build dir
 build-mingw/
+# CUDA build dir
+build-cuda/

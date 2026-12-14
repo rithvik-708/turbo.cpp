@@ -11,6 +11,29 @@ endif()
 
 option(TURBO_NATIVE "Tune for the build machine (-march=native)" ON)
 option(TURBO_BUILD_TESTS "Build the GoogleTest suite" ON)
+option(TURBO_CUDA "Build the CUDA backend (needs the CUDA toolkit)" OFF)
+
+if(TURBO_CUDA)
+  # Must be set before enable_language(), or CMake picks its own default.
+  # 89 = Ada Lovelace (RTX 40xx). Override with -DCMAKE_CUDA_ARCHITECTURES=..
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set(CMAKE_CUDA_ARCHITECTURES 89)
+  endif()
+  enable_language(CUDA)
+  find_package(CUDAToolkit REQUIRED)
+
+  # nvcc compiles the CPU-side half of .cu files with its own "host compiler".
+  # If that is a different GCC than the one building the .cpp files, the two
+  # halves expect different C++ runtimes and linking fails. Stop early instead.
+  if(NOT CMAKE_CXX_COMPILER_VERSION VERSION_EQUAL CMAKE_CUDA_HOST_COMPILER_VERSION)
+    message(FATAL_ERROR
+      "C++ compiler is GCC ${CMAKE_CXX_COMPILER_VERSION} but nvcc uses GCC "
+      "${CMAKE_CUDA_HOST_COMPILER_VERSION}. Configure with the same one for both, e.g.\n"
+      "  -DCMAKE_CXX_COMPILER=g++-13 -DCMAKE_CUDA_HOST_COMPILER=g++-13")
+  endif()
+  set(CMAKE_CUDA_STANDARD 20)
+  set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+endif()
 
 if(NOT MINGW)
   find_package(OpenMP REQUIRED)
@@ -40,6 +63,20 @@ add_library(tensor_lib
   src/core/profiler.cpp
 )
 target_include_directories(tensor_lib PUBLIC include)
+
+if(TURBO_CUDA)
+  target_sources(tensor_lib PRIVATE
+    src/cuda/device.cu
+    src/cuda/copy.cu
+  )
+  target_link_libraries(tensor_lib PUBLIC CUDA::cudart)
+  # Lets C++ code write #ifdef TURBO_WITH_CUDA around GPU-only paths.
+  target_compile_definitions(tensor_lib PUBLIC TURBO_WITH_CUDA)
+  # -lineinfo maps GPU instructions back to source lines in Nsight Compute.
+  # -Xcompiler passes the warning flags on to the host compiler.
+  target_compile_options(tensor_lib PUBLIC
+    "$<$<COMPILE_LANGUAGE:CUDA>:-lineinfo;-Xcompiler=-Wall,-Wextra>")
+endif()
 if(MINGW)
   # Link libgomp statically along with the rest of the runtime (see below).
   target_compile_options(tensor_lib PUBLIC -fopenmp)
@@ -49,12 +86,15 @@ else()
 endif()
 
 # SIMD baseline: AVX2 + FMA + F16C are required by the kernels.
+# These are g++ flags. nvcc rejects them, so they apply to C++ files only.
 if(TURBO_NATIVE)
-  target_compile_options(tensor_lib PUBLIC -march=native -mavx2 -mfma -mf16c)
+  target_compile_options(tensor_lib PUBLIC
+    "$<$<COMPILE_LANGUAGE:CXX>:-march=native;-mavx2;-mfma;-mf16c>")
 else()
-  target_compile_options(tensor_lib PUBLIC -mavx2 -mfma -mf16c)
+  target_compile_options(tensor_lib PUBLIC "$<$<COMPILE_LANGUAGE:CXX>:-mavx2;-mfma;-mf16c>")
 endif()
-target_compile_options(tensor_lib PUBLIC $<$<CONFIG:Release>:-O3> -Wall -Wextra)
+target_compile_options(tensor_lib PUBLIC
+  "$<$<COMPILE_LANGUAGE:CXX>:$<$<CONFIG:Release>:-O3>;-Wall;-Wextra>")
 if(WIN32)
   target_link_libraries(tensor_lib PUBLIC psapi)
 endif()
@@ -78,6 +118,11 @@ target_link_libraries(benchmark_gemm PRIVATE tensor_lib)
 
 add_executable(benchmark_quant benchmarks/benchmark_quant.cpp)
 target_link_libraries(benchmark_quant PRIVATE tensor_lib)
+
+if(TURBO_CUDA)
+  add_executable(benchmark_bandwidth benchmarks/benchmark_bandwidth.cu)
+  target_link_libraries(benchmark_bandwidth PRIVATE tensor_lib)
+endif()
 
 # ---------------------------------------------------------------------------
 # Tests
