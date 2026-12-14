@@ -60,3 +60,6 @@ input.txt
 build-mingw/
 # CUDA build dir
 build-cuda/
+
+# Benchmark comparison outputs (benchmarks/compare/compare.py)
+benchmarks/compare/results/

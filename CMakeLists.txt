@@ -127,6 +127,10 @@ target_link_libraries(benchmark_gemm PRIVATE tensor_lib)
 add_executable(benchmark_quant benchmarks/benchmark_quant.cpp)
 target_link_libraries(benchmark_quant PRIVATE tensor_lib)
 
+# llama-bench-style throughput tool (CPU and CUDA builds); see benchmarks/compare/
+add_executable(turbo_bench benchmarks/turbo_bench.cpp)
+target_link_libraries(turbo_bench PRIVATE tensor_lib)
+
 if(TURBO_CUDA)
   add_executable(benchmark_bandwidth benchmarks/benchmark_bandwidth.cu)
   target_link_libraries(benchmark_bandwidth PRIVATE tensor_lib)
@@ -144,4 +148,10 @@ endif()
 if(TURBO_BUILD_TESTS)
   enable_testing()
   add_subdirectory(tests)
+  # The benchmark comparison script's own tests (fake engines; no GPU or model needed).
+  find_package(Python3 COMPONENTS Interpreter QUIET)
+  if(Python3_Interpreter_FOUND)
+    add_test(NAME CompareScript
+             COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/compare/test_compare.py)
+  endif()
 endif()
