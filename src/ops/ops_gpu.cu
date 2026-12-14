@@ -5,6 +5,8 @@
 // Milestone 3: one straightforward, correct kernel per op.
 // Milestone 4: an int8 dp4a matrix-vector kernel for decode (M == 1), where
 //              speed is set by how fast the weights stream out of DRAM.
+// Milestone 5: prefill (many rows) on cuBLAS tensor cores: weights are
+//              unpacked to FP16 one tile at a time and multiplied by GEMM.
 //
 // Quantized weights stay in their GGUF block layout in GPU memory. Both
 // matmul kernels unpack them on the fly through one shared view of a block:
@@ -18,9 +20,11 @@
 #include "turbo/cuda/device.hpp"
 #include "turbo/tensor/quant_types.hpp"
 
+#include <cublas_v2.h>
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -332,6 +336,44 @@ __global__ void matvec_q8_kernel(const int8_t *__restrict__ xq, const float *__r
 }
 
 // ===========================================================================
+// Matmul, GEMM path (Milestone 5): many rows, on cuBLAS
+// ===========================================================================
+//
+// With M rows the same weights are reused M times, so prefill is limited by
+// arithmetic, not bandwidth. Tensor cores multiply FP16 matrices many times
+// faster than ordinary FP32 instructions, so both operands are converted to
+// FP16 and cuBLAS accumulates in FP32. The unpacked weights only ever exist
+// for one tile of rows at a time, in a reused scratch buffer.
+
+// One thread per 32-weight chunk: rows [n0, n0 + rows) of W into FP16 out[rows, K].
+template <typename Fmt>
+__global__ void dequant_f16_kernel(const uint8_t *__restrict__ W, size_t row_bytes, int K,
+                                   int n0, int rows, __half *__restrict__ out) {
+  const int chunks_per_row = K / 32;
+  const size_t idx = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x;
+  if (idx >= static_cast<size_t>(rows) * chunks_per_row) return;
+  const int r = static_cast<int>(idx / chunks_per_row), c = static_cast<int>(idx % chunks_per_row);
+  float w[32];
+  dequant_chunk<Fmt>(W + static_cast<size_t>(n0 + r) * row_bytes, c, w);
+  // Pack 8 halves per 16-byte store: 4 wide stores instead of 16 narrow ones
+  // (the chunk is 64 bytes and 64-byte aligned since K % 32 == 0).
+  uint4 *o = reinterpret_cast<uint4 *>(out + static_cast<size_t>(r) * K + c * 32);
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    __half2 h[4];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) h[j] = __floats2half2_rn(w[8 * i + 2 * j], w[8 * i + 2 * j + 1]);
+    o[i] = *reinterpret_cast<const uint4 *>(h);
+  }
+}
+
+__global__ void f32_to_f16_kernel(const float *__restrict__ x, __half *__restrict__ y, size_t n) {
+  for (size_t i = blockIdx.x * static_cast<size_t>(blockDim.x) + threadIdx.x; i < n;
+       i += static_cast<size_t>(gridDim.x) * blockDim.x)
+    y[i] = __float2half_rn(x[i]);
+}
+
+// ===========================================================================
 // Element-wise and row-wise kernels
 // ===========================================================================
 
@@ -450,9 +492,145 @@ __global__ void attention_kernel(float *out, const float *q, const float *keys, 
   }
 }
 
+// Tiled ("flash") attention for many queries (prefill), Milestone 5.
+//
+// The simple kernel above gives every (head, query) its own block, and each
+// thread reads a different key row: uncoalesced, and the whole K/V history is
+// re-read for every query. Here a block takes a tile of kFlashQ queries of one
+// head and streams K/V through shared memory kFlashK keys at a time (one
+// coalesced load serves all kFlashQ queries). Softmax is computed "online":
+// each query keeps a running max m and running sum l, and when a new tile
+// raises the max, the old output and sum are rescaled by exp(m_old - m_new).
+// So the [queries x keys] score matrix never exists in memory.
+//
+// 128 threads: thread t owns query row r = t / 8 of the tile and, within it,
+// keys c, c+8, c+16, c+24 of each K tile and output dims c, c+8, ..., so the
+// 8 threads of a row sit in one warp and reduce with shuffles.
+constexpr int kFlashQ = 16;      // queries per block
+constexpr int kFlashK = 32;      // keys per shared-memory tile
+constexpr int kFlashMaxDim = 128; // head_dim limit (8 threads x 16 dims)
+
+__global__ void flash_attention_kernel(float *out, const float *q, const float *keys,
+                                       const float *vals, int n_q, int kv_len, int q_pos0,
+                                       int key_pos0, int num_heads, int n_rep, int head_dim,
+                                       float scale) {
+  extern __shared__ float smem[];
+  // +1 float per row: rows then start in different banks, so the 8 threads
+  // reading 8 different rows at the same column do not conflict.
+  const int ld = head_dim + 1;
+  float *Qs = smem;                    // [kFlashQ][ld]
+  float *Ks = Qs + kFlashQ * ld;       // [kFlashK][ld]
+  float *Vs = Ks + kFlashK * ld;       // [kFlashK][head_dim]
+  float *Ps = Vs + kFlashK * head_dim; // [kFlashQ][kFlashK] probabilities
+
+  const int h = blockIdx.x, q0 = blockIdx.y * kFlashQ;
+  const int kv_h = h / n_rep;
+  const int q_row = num_heads * head_dim, kv_row = (num_heads / n_rep) * head_dim;
+  const int t = threadIdx.x, r = t / 8, c = t % 8;
+  const int rows = min(kFlashQ, n_q - q0);
+
+  for (int i = t; i < kFlashQ * head_dim; i += blockDim.x) {
+    const int rr = i / head_dim, d = i % head_dim;
+    Qs[rr * ld + d] = rr < rows ? q[static_cast<size_t>(q0 + rr) * q_row + h * head_dim + d] : 0.0f;
+  }
+
+  const int my_pos = q_pos0 + q0 + r;          // absolute position of this row's query
+  const int last_pos = q_pos0 + q0 + rows - 1; // last query of the tile
+  // Keys beyond the last query's position are masked for the whole tile.
+  const int kv_end = min(kv_len, last_pos + 1 - key_pos0);
+
+  float o[kFlashMaxDim / 8] = {};
+  float m = -INFINITY, l = 0.0f;
+
+  for (int k0 = 0; k0 < kv_end; k0 += kFlashK) {
+    __syncthreads(); // previous tile fully consumed (also orders the Q load)
+    for (int i = t; i < kFlashK * head_dim; i += blockDim.x) {
+      const int j = i / head_dim, d = i % head_dim;
+      const bool in = k0 + j < kv_end;
+      const size_t off = static_cast<size_t>(k0 + j) * kv_row + kv_h * head_dim + d;
+      Ks[j * ld + d] = in ? keys[off] : 0.0f;
+      Vs[j * head_dim + d] = in ? vals[off] : 0.0f;
+    }
+    __syncthreads();
+
+    // Scores for keys c, c+8, c+16, c+24 of this tile, causally masked.
+    float sc[kFlashK / 8];
+    float tile_max = -INFINITY;
+#pragma unroll
+    for (int u = 0; u < kFlashK / 8; ++u) {
+      const int j = c + 8 * u;
+      const bool visible = r < rows && k0 + j < kv_end && key_pos0 + k0 + j <= my_pos;
+      float dot = 0.0f;
+      if (visible)
+        for (int d = 0; d < head_dim; ++d) dot += Qs[r * ld + d] * Ks[j * ld + d];
+      sc[u] = visible ? dot * scale : -INFINITY;
+      tile_max = fmaxf(tile_max, sc[u]);
+    }
+    // Max and sum over the 8 threads of this row (lanes 8r .. 8r+7).
+    for (int off = 4; off > 0; off >>= 1) tile_max = fmaxf(tile_max, __shfl_xor_sync(kFullMask, tile_max, off));
+    const float m_new = fmaxf(m, tile_max);
+    // exp(-inf - -inf) would be NaN: a row with nothing visible yet stays at 0.
+    const float alpha = m_new == -INFINITY ? 1.0f : expf(m - m_new);
+    float tile_sum = 0.0f;
+#pragma unroll
+    for (int u = 0; u < kFlashK / 8; ++u) {
+      const float p = m_new == -INFINITY ? 0.0f : expf(sc[u] - m_new);
+      Ps[r * kFlashK + c + 8 * u] = p;
+      tile_sum += p;
+    }
+    for (int off = 4; off > 0; off >>= 1) tile_sum += __shfl_xor_sync(kFullMask, tile_sum, off);
+    l = l * alpha + tile_sum;
+    m = m_new;
+    __syncwarp(); // Ps of this row was written by lanes of this same warp
+
+    // o = o * alpha + P · V for this thread's output dims.
+#pragma unroll
+    for (int i = 0; i < kFlashMaxDim / 8; ++i) {
+      const int d = c + 8 * i;
+      if (d < head_dim) {
+        float acc = o[i] * alpha;
+        for (int j = 0; j < kFlashK; ++j) acc += Ps[r * kFlashK + j] * Vs[j * head_dim + d];
+        o[i] = acc;
+      }
+    }
+  }
+
+  if (r < rows) {
+    const float inv = l > 0.0f ? 1.0f / l : 0.0f;
+    float *dst = out + static_cast<size_t>(q0 + r) * q_row + h * head_dim;
+#pragma unroll
+    for (int i = 0; i < kFlashMaxDim / 8; ++i) {
+      const int d = c + 8 * i;
+      if (d < head_dim) dst[d] = o[i] * inv;
+    }
+  }
+}
+
 // ===========================================================================
 // Host-side helpers
 // ===========================================================================
+
+unsigned grid_for(size_t n, int threads) {
+  return static_cast<unsigned>(std::min<size_t>((n + threads - 1) / threads, 65535));
+}
+
+[[noreturn]] void unsupported(const char *op, DataType t) {
+  throw std::runtime_error(std::string("ops::") + op + ": no GPU kernel for weight dtype " +
+                           std::to_string(static_cast<int>(t)));
+}
+
+// Calls fn(FmtX{}) for the format matching `t`.
+template <typename Fn> void dispatch_format(DataType t, const char *op, Fn &&fn) {
+  switch (t) {
+  case DataType::Q8_0: return fn(FmtQ8_0{});
+  case DataType::Q4_0: return fn(FmtQ4_0{});
+  case DataType::Q4_K: return fn(FmtQ4_K{});
+  case DataType::Q6_K: return fn(FmtQ6_K{});
+  case DataType::FP32: return fn(FmtF32{});
+  case DataType::FP16: return fn(FmtF16{});
+  default: unsupported(op, t);
+  }
+}
 
 // A device buffer that grows on demand and is reused across calls (for the
 // quantized activation and uploaded token IDs), so ops do not cudaMalloc per
@@ -478,26 +656,85 @@ private:
 
 Scratch g_act_scratch; // quantized activations for the int8 matvec
 Scratch g_ids_scratch; // token IDs for the embedding gather
+Scratch g_x16_scratch; // FP16 activations for the GEMM path
+Scratch g_w16_scratch; // one tile of FP16-unpacked weights for the GEMM path
 
-unsigned grid_for(size_t n, int threads) {
-  return static_cast<unsigned>(std::min<size_t>((n + threads - 1) / threads, 65535));
+// Upper bound on the FP16 weight tile (elements): 64 MiB. Large matrices
+// (e.g. a 128K-row output projection) are multiplied in several tiles.
+constexpr size_t kMaxTileElems = size_t(32) << 20;
+
+void cublas_check(cublasStatus_t st, const char *what) {
+  if (st != CUBLAS_STATUS_SUCCESS)
+    throw std::runtime_error(std::string("cuBLAS error ") + std::to_string(static_cast<int>(st)) +
+                             " in " + what);
 }
 
-[[noreturn]] void unsupported(const char *op, DataType t) {
-  throw std::runtime_error(std::string("ops::") + op + ": no GPU kernel for weight dtype " +
-                           std::to_string(static_cast<int>(t)));
+// One cuBLAS handle for the process, created on first use (it is expensive:
+// it allocates workspace and loads kernels). Works on the default stream.
+cublasHandle_t cublas() {
+  static cublasHandle_t handle = [] {
+    cublasHandle_t h = nullptr;
+    cublas_check(cublasCreate(&h), "cublasCreate");
+    return h;
+  }();
+  return handle;
 }
 
-// Calls fn(FmtX{}) for the format matching `t`.
-template <typename Fn> void dispatch_format(DataType t, const char *op, Fn &&fn) {
-  switch (t) {
-  case DataType::Q8_0: return fn(FmtQ8_0{});
-  case DataType::Q4_0: return fn(FmtQ4_0{});
-  case DataType::Q4_K: return fn(FmtQ4_K{});
-  case DataType::Q6_K: return fn(FmtQ6_K{});
-  case DataType::FP32: return fn(FmtF32{});
-  case DataType::FP16: return fn(FmtF16{});
-  default: unsupported(op, t);
+// Row count from which a matmul goes to cuBLAS instead of the float kernel.
+// The float kernel re-reads the weights for every row (about 14.5 ms per row
+// for a 3B Q4_K model on an RTX 4050); the cuBLAS path pays a fixed ~62 ms to
+// dequantize all weights to FP16 and then barely grows with M. They cross
+// between 4 and 5 rows (benchmark_prefill). TURBO_GEMM_MIN_ROWS overrides it.
+size_t gemm_min_rows() {
+  static const size_t v = [] {
+    const char *e = std::getenv("TURBO_GEMM_MIN_ROWS");
+    return e && *e ? static_cast<size_t>(std::strtoull(e, nullptr, 10)) : size_t(5);
+  }();
+  return v;
+}
+
+// Y[M, N] = X[M, K] · Wᵀ through cuBLAS. cuBLAS is column-major: a row-major
+// [R, C] matrix is a column-major [C, R] one. So Yᵀ (N x M) = W (N x K, i.e.
+// the transpose of column-major [K, N]) · Xᵀ (K x M), and rows n0.. of a tile
+// land at column offset n0 of Yᵀ with leading dimension N.
+void matmul_gemm(const float *X, size_t M, size_t K, const uint8_t *W, DataType wtype,
+                 size_t row_bytes, size_t N, float *Y) {
+  const float one = 1.0f, zero = 0.0f;
+  const int m = static_cast<int>(M), k = static_cast<int>(K);
+  if (wtype == DataType::FP32) {
+    // Already FP32 [N, K] row-major: plain SGEMM, no conversion.
+    cublas_check(cublasSgemm(cublas(), CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(N), m, k, &one,
+                             reinterpret_cast<const float *>(W), k, X, k, &zero, Y,
+                             static_cast<int>(N)),
+                 "cublasSgemm");
+    return;
+  }
+
+  auto *x16 = static_cast<__half *>(g_x16_scratch.get(M * K * sizeof(__half)));
+  f32_to_f16_kernel<<<grid_for(M * K, 256), 256>>>(X, x16, M * K);
+  TURBO_CUDA_KERNEL_CHECK();
+
+  const size_t tile = std::max<size_t>(1, std::min(N, kMaxTileElems / K));
+  for (size_t n0 = 0; n0 < N; n0 += tile) {
+    const size_t rows = std::min(tile, N - n0);
+    const __half *w16;
+    if (wtype == DataType::FP16) {
+      w16 = reinterpret_cast<const __half *>(W) + n0 * K; // already FP16 rows
+    } else {
+      auto *buf = static_cast<__half *>(g_w16_scratch.get(rows * K * sizeof(__half)));
+      const size_t chunks = rows * (K / 32);
+      dispatch_format(wtype, "matmul_weight", [&](auto fmt) {
+        dequant_f16_kernel<decltype(fmt)><<<static_cast<unsigned>((chunks + 255) / 256), 256>>>(
+            W, row_bytes, k, static_cast<int>(n0), static_cast<int>(rows), buf);
+      });
+      TURBO_CUDA_KERNEL_CHECK();
+      w16 = buf;
+    }
+    // FP16 inputs, FP32 accumulation and output, tensor cores allowed.
+    cublas_check(cublasGemmEx(cublas(), CUBLAS_OP_T, CUBLAS_OP_N, static_cast<int>(rows), m, k, &one,
+                              w16, CUDA_R_16F, k, x16, CUDA_R_16F, k, &zero, Y + n0, CUDA_R_32F,
+                              static_cast<int>(N), CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+                 "cublasGemmEx");
   }
 }
 
@@ -513,6 +750,11 @@ void matmul_weight(const float *X, size_t M, size_t K, const uint8_t *W, DataTyp
   if (reinterpret_cast<uintptr_t>(X) % 16 != 0)
     throw std::runtime_error("ops::matmul_weight (GPU): activations must be 16-byte aligned");
   const dim3 block(kWarp * kWarpsPerBlock);
+
+  if (M >= gemm_min_rows()) {
+    matmul_gemm(X, M, K, W, wtype, row_bytes, N, Y);
+    return;
+  }
 
   if (M == 1 && is_quantized(wtype)) {
     // Decode: quantize the activation once, then stream the weights.
@@ -593,6 +835,20 @@ void rope(float *x, size_t rows, size_t n_heads, size_t head_dim, size_t n_rot, 
 void attention(float *out, const float *q, const float *keys, const float *vals, size_t n_q,
                size_t kv_len, size_t q_pos0, size_t key_pos0, const AttentionParams &p) {
   if (n_q == 0) return;
+  const float scale = 1.0f / sqrtf(static_cast<float>(p.head_dim));
+  if (n_q > 1 && p.head_dim <= static_cast<size_t>(kFlashMaxDim)) {
+    // Prefill: tiled kernel. Shared memory: Q and K tiles (padded rows), the
+    // V tile and the probabilities; about 43 KiB at head_dim 128.
+    const size_t hd = p.head_dim;
+    const size_t smem = ((kFlashQ + kFlashK) * (hd + 1) + kFlashK * hd + kFlashQ * kFlashK) * sizeof(float);
+    const dim3 grid(static_cast<unsigned>(p.num_heads), static_cast<unsigned>((n_q + kFlashQ - 1) / kFlashQ));
+    flash_attention_kernel<<<grid, 128, smem>>>(
+        out, q, keys, vals, static_cast<int>(n_q), static_cast<int>(kv_len), static_cast<int>(q_pos0),
+        static_cast<int>(key_pos0), static_cast<int>(p.num_heads),
+        static_cast<int>(p.num_heads / p.num_kv_heads), static_cast<int>(hd), scale);
+    TURBO_CUDA_KERNEL_CHECK();
+    return;
+  }
   const size_t smem = (p.head_dim + kv_len) * sizeof(float);
   // Above 48 KiB of shared memory a kernel must opt in explicitly.
   static size_t opted_in = 48 * 1024;
@@ -613,8 +869,7 @@ void attention(float *out, const float *q, const float *keys, const float *vals,
   attention_kernel<<<grid, 128, smem>>>(
       out, q, keys, vals, static_cast<int>(kv_len), static_cast<int>(q_pos0),
       static_cast<int>(key_pos0), static_cast<int>(p.num_heads),
-      static_cast<int>(p.num_heads / p.num_kv_heads), static_cast<int>(p.head_dim),
-      1.0f / sqrtf(static_cast<float>(p.head_dim)));
+      static_cast<int>(p.num_heads / p.num_kv_heads), static_cast<int>(p.head_dim), scale);
   TURBO_CUDA_KERNEL_CHECK();
 }
 

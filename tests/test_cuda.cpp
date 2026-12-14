@@ -254,29 +254,40 @@ TEST(CudaOps, RopeMatchesCpuBothLayouts) {
   }
 }
 
-TEST(CudaOps, KvStoreAndAttentionMatchCpu) {
+// Two histories, at head_dim 64 and 128:
+//  - an empty cache filled by a 40-token prefill (several query tiles of the
+//    tiled kernel, a partial last tile, early queries whose later key tiles
+//    are fully masked), then 6 more tokens and 1 decode token;
+//  - a cache already holding 250 positions, then 6 tokens and 1.
+// Exercises the causal mask, GQA head sharing and both GPU kernels.
+class CudaAttention : public ::testing::TestWithParam<size_t> {};
+
+TEST_P(CudaAttention, KvStoreAndAttentionMatchCpu) {
   SKIP_WITHOUT_GPU();
-  const ops::AttentionParams p{8, 2, 64};
-  const size_t q_row = 8 * 64, kv_row = 2 * 64, max_seq = 300;
-  // A cache that already holds 290 positions, then 6 new tokens (prefill-like)
-  // and then 1 (decode-like): exercises the causal mask and GQA head sharing.
-  Tensor c_k = Tensor(random_floats(max_seq * kv_row, 9), {max_seq, 2, 64});
-  Tensor c_v = Tensor(random_floats(max_seq * kv_row, 10), {max_seq, 2, 64});
-  Tensor g_k = c_k.to(Device::CUDA), g_v = c_v.to(Device::CUDA);
-  size_t start = 290;
-  for (size_t n_q : {6, 1}) {
-    Tensor c_new(random_floats(n_q * kv_row, 11 + n_q), {n_q, kv_row});
-    ops::kv_store(c_k, c_new, start);
-    ops::kv_store(g_k, c_new.to(Device::CUDA), start);
-    Tensor c_q(random_floats(n_q * q_row, 20 + n_q), {n_q, q_row});
-    Tensor c_out = Tensor::zeros({n_q, q_row}), g_out = Tensor::zeros({n_q, q_row}, Device::CUDA);
-    ops::attention(c_out, c_q, c_k, c_v, start + n_q, start, 0, p);
-    ops::attention(g_out, c_q.to(Device::CUDA), g_k, g_v, start + n_q, start, 0, p);
-    expect_close(host(g_out), host(c_out), 1e-5, 1e-4, "attention");
-    start += n_q;
+  const size_t hd = GetParam();
+  const ops::AttentionParams p{8, 2, hd};
+  const size_t q_row = 8 * hd, kv_row = 2 * hd, max_seq = 300;
+  for (size_t first : {size_t{0}, size_t{250}}) {
+    Tensor c_k = Tensor(random_floats(max_seq * kv_row, 9), {max_seq, 2, hd});
+    Tensor c_v = Tensor(random_floats(max_seq * kv_row, 10), {max_seq, 2, hd});
+    Tensor g_k = c_k.to(Device::CUDA), g_v = c_v.to(Device::CUDA);
+    size_t start = first;
+    for (size_t n_q : first == 0 ? std::vector<size_t>{40, 6, 1} : std::vector<size_t>{6, 1}) {
+      Tensor c_new(random_floats(n_q * kv_row, 11 + n_q), {n_q, kv_row});
+      ops::kv_store(c_k, c_new, start);
+      ops::kv_store(g_k, c_new.to(Device::CUDA), start);
+      Tensor c_q(random_floats(n_q * q_row, 20 + n_q), {n_q, q_row});
+      Tensor c_out = Tensor::zeros({n_q, q_row}), g_out = Tensor::zeros({n_q, q_row}, Device::CUDA);
+      ops::attention(c_out, c_q, c_k, c_v, start + n_q, start, 0, p);
+      ops::attention(g_out, c_q.to(Device::CUDA), g_k, g_v, start + n_q, start, 0, p);
+      expect_close(host(g_out), host(c_out), 1e-5, 1e-4, "attention");
+      start += n_q;
+    }
+    expect_close(host(g_k), host(c_k), 0, 0, "kv_store");
   }
-  expect_close(host(g_k), host(c_k), 0, 0, "kv_store");
 }
+
+INSTANTIATE_TEST_SUITE_P(HeadDims, CudaAttention, ::testing::Values(size_t{64}, size_t{128}));
 
 struct FormatCase {
   DataType type;
@@ -286,9 +297,12 @@ struct FormatCase {
 class CudaMatmul : public ::testing::TestWithParam<FormatCase> {};
 
 // GPU matmul vs an exact double-precision reference on dequantized weights.
-// M > 1 runs the float kernel: tight tolerance. M == 1 with quantized weights
-// runs the int8 kernel, whose only extra error is rounding each activation to
-// the nearest of 255 levels per 32-value chunk; the tolerance is that bound.
+// 1 < M < 5 runs the float kernel: tight tolerance. M == 1 with quantized
+// weights runs the int8 kernel, whose only extra error is rounding each
+// activation to the nearest of 255 levels per 32-value chunk; the tolerance is
+// that bound. M >= 5 (gemm_min_rows) runs cuBLAS: FP32 weights stay FP32 (tight), every other
+// format multiplies FP16 copies of X and W (each rounded with relative error
+// <= 2^-11), so the error is bounded by about 2^-10 * sum |w*x|.
 TEST_P(CudaMatmul, MatchesExactReference) {
   SKIP_WITHOUT_GPU();
   const DataType t = GetParam().type;
@@ -302,7 +316,7 @@ TEST_P(CudaMatmul, MatchesExactReference) {
   }
   Tensor W = weight_tensor(bytes, t, K, N).to(Device::CUDA);
 
-  for (size_t M : {1, 5, 9}) {
+  for (size_t M : {1, 2, 4, 5, 9, 40}) {
     const auto x = random_floats(M * K, 40 + M);
     Tensor Y = Tensor::zeros({M, N}, Device::CUDA);
     ops::matmul_weight(Y, Tensor(x, {M, K}).to(Device::CUDA), W);
@@ -322,7 +336,8 @@ TEST_P(CudaMatmul, MatchesExactReference) {
             for (size_t i = 0; i < 32; ++i) bound += std::fabs(wf[n * K + c * 32 + i]) * amax / 254.0;
           }
         }
-        const double tol = 1e-5 * abs_sum + 1.01 * bound + 1e-5;
+        const bool fp16_gemm = M >= 5 && t != DataType::FP32;
+        const double tol = (fp16_gemm ? 2e-3 : 1e-5) * abs_sum + 1.01 * bound + 1e-5;
         ASSERT_NEAR(y[m * N + n], ref, tol) << GetParam().name << " M=" << M << " m=" << m << " n=" << n;
       }
   }

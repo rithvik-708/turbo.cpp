@@ -14,8 +14,9 @@
 namespace turbo::ops::gpu {
 
 // Y[M, N] = X[M, K] · Wᵀ; W is N rows of `row_bytes` bytes in format wtype.
-// M == 1 with a quantized W takes the int8 dp4a kernel (decode); everything
-// else takes the float kernel. Requires K % 32 == 0.
+// M == 1 with a quantized W takes the int8 dp4a kernel (decode); many rows
+// (prefill) take cuBLAS on FP16 tensor cores; the rest take the float kernel.
+// Requires K % 32 == 0.
 void matmul_weight(const float *X, size_t M, size_t K, const uint8_t *W, DataType wtype,
                    size_t row_bytes, size_t N, float *Y);
 

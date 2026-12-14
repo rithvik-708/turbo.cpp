@@ -74,7 +74,7 @@ if(TURBO_CUDA)
     src/cuda/copy.cu
     src/ops/ops_gpu.cu
   )
-  target_link_libraries(tensor_lib PUBLIC CUDA::cudart)
+  target_link_libraries(tensor_lib PUBLIC CUDA::cudart CUDA::cublas)
   # Lets C++ code write #ifdef TURBO_WITH_CUDA around GPU-only paths.
   target_compile_definitions(tensor_lib PUBLIC TURBO_WITH_CUDA)
   # -lineinfo maps GPU instructions back to source lines in Nsight Compute.
@@ -132,6 +132,8 @@ if(TURBO_CUDA)
   target_link_libraries(benchmark_bandwidth PRIVATE tensor_lib)
   add_executable(benchmark_matvec benchmarks/benchmark_matvec.cu)
   target_link_libraries(benchmark_matvec PRIVATE tensor_lib)
+  add_executable(benchmark_prefill benchmarks/benchmark_prefill.cu)
+  target_link_libraries(benchmark_prefill PRIVATE tensor_lib)
 endif()
 
 # ---------------------------------------------------------------------------
