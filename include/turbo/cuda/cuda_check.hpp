@@ -23,6 +23,11 @@ namespace turbo::cuda {
 // [[noreturn]] tells the compiler control never comes back from here.
 [[noreturn]] inline void throw_cuda_error(cudaError_t err, const char *expr,
                                           const char *file, int line) {
+  // CUDA also records the failure as the "last error". Clear it, or the next
+  // TURBO_CUDA_KERNEL_CHECK (which reads that slot) would report this same
+  // error again from an unrelated kernel. Sticky errors (a crashed kernel)
+  // cannot be cleared; every later call fails anyway.
+  (void)cudaGetLastError();
   throw std::runtime_error(std::string("CUDA error ") + cudaGetErrorName(err) + ": " +
                            cudaGetErrorString(err) + "\n  at " + file + ":" +
                            std::to_string(line) + "\n  in " + expr);

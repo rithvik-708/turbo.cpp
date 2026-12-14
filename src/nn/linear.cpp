@@ -39,6 +39,11 @@ Tensor Linear::forward(const Tensor &input) {
   return output;
 }
 
+void Linear::move_to(Device device) {
+  weight = weight.to(device);
+  bias = bias.to(device);
+}
+
 void Linear::forward_into(Tensor &out, const Tensor &input) {
   if (!ops::is_row_weight(weight)) {
     // Legacy layers (Linear(in, out)) keep a plain [in, out] FP32 matrix that

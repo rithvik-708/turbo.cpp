@@ -18,9 +18,13 @@ private:
 
     // Tracks how many tokens are currently in the cache
     int current_seq_len_ = 0;
+    Device device_ = Device::CPU;
 
 public:
-    KVCache(int max_seq_len, int num_layers, int num_kv_heads, int head_dim);
+    // Allocates zeroed K and V buffers for every layer on `device`. Put it on
+    // the same device as the model.
+    KVCache(int max_seq_len, int num_layers, int num_kv_heads, int head_dim,
+            Device device = Device::CPU);
 
     // Getters for the Attention layer to update and read the cache
     Tensor& get_k_cache(int layer_idx) { return k_caches_[layer_idx]; }
@@ -28,6 +32,9 @@ public:
 
     int get_current_seq_len() const { return current_seq_len_; }
     int get_max_seq_len() const { return max_seq_len_; }
+    Device device() const { return device_; }
+    // Total bytes held by the K and V buffers of all layers.
+    size_t size_bytes() const;
     void increment_seq_len(int amount) { current_seq_len_ += amount; }
     void clear() { current_seq_len_ = 0; }
 };

@@ -163,3 +163,12 @@ TEST(Workspace, ReserveOnlyGrows) {
   ws.reserve(32);
   EXPECT_EQ(ws.capacity(), 32u);
 }
+
+#ifndef TURBO_WITH_CUDA
+// A CPU-only build has no GPU memory: asking for it must fail clearly.
+TEST(Device, CudaUnavailableInCpuBuild) {
+  Tensor t(std::vector<float>{1, 2, 3}, {3});
+  EXPECT_THROW(t.to(Device::CUDA), std::runtime_error);
+  EXPECT_THROW(Tensor::zeros({4}, Device::CUDA), std::runtime_error);
+}
+#endif

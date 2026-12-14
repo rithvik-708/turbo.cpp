@@ -44,6 +44,14 @@ public:
 
   // Buffer widths this block needs from a Workspace.
   WorkspaceDims workspace_dims();
+
+  // Moves every weight of the block to `device`.
+  void move_to(Device device) {
+    attention_norm.move_to(device);
+    attention.move_to(device);
+    ffn_norm.move_to(device);
+    ffn.move_to(device);
+  }
 };
 
 } // namespace nn

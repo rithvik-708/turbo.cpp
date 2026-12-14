@@ -31,6 +31,7 @@
 #include "turbo/core/generate.hpp"
 #include "turbo/core/kv_cache.hpp"
 #include "turbo/core/profiler.hpp"
+#include "turbo/cuda/device.hpp"
 #include "turbo/core/sampler.hpp"
 #include "turbo/core/tokenizer.hpp"
 #include "turbo/loader/gguf_loader.hpp"
@@ -150,6 +151,7 @@ struct Options {
   int threads = 0;
   int batch = 512;
   bool verbose = false;
+  bool gpu = false; // run the model on the CUDA GPU
   SamplerParams sp;
 };
 
@@ -172,6 +174,7 @@ void print_usage(const char *argv0) {
       << "      --repeat-penalty <f>  repetition penalty, 1 = off (default 1.1)\n"
       << "      --repeat-last-n <int> window for the repetition penalty (default 64)\n"
       << "      --seed <uint64>       RNG seed (default: random)\n"
+      << "      --gpu                 run on the NVIDIA GPU (needs a TURBO_CUDA=ON build)\n"
       << "      --verbose             print model/loader details\n"
       << "  -h, --help                show this help\n\n"
       << "Examples:\n"
@@ -204,6 +207,7 @@ bool parse_args(const std::vector<std::string> &argv, Options &o) {
     else if (a == "--repeat-last-n") o.sp.repeat_last_n = std::stoi(need(i));
     else if (a == "--seed") o.sp.seed = std::stoull(need(i));
     else if (a == "--verbose") o.verbose = true;
+    else if (a == "--gpu") o.gpu = true;
     else if (o.model.empty() && !a.empty() && a[0] != '-') o.model = a; // legacy: positional model path
     else throw std::invalid_argument("unknown argument: " + a);
   }
@@ -278,8 +282,18 @@ int main(int argc, char **argv) {
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_load).count();
     Tokenizer tokenizer(loader);
     MiniGPT model(loader, static_cast<size_t>(opt.ctx), opt.verbose);
+    double vram_mb = 0.0;
+    if (opt.gpu) {
+      // Copy the weights to the GPU once; the KV cache is allocated there too.
+      size_t free_before = 0, free_after = 0, total = 0;
+      cuda::memory_info(free_before, total);
+      model.to(Device::CUDA);
+      cuda::memory_info(free_after, total);
+      vram_mb = (free_before - free_after) / (1024.0 * 1024.0);
+    }
     KVCache cache(opt.ctx, static_cast<int>(model.get_num_layers()),
-                  static_cast<int>(model.get_num_kv_heads()), static_cast<int>(model.get_head_dim()));
+                  static_cast<int>(model.get_num_kv_heads()), static_cast<int>(model.get_head_dim()),
+                  model.device());
     const double load_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_load).count();
 
@@ -299,6 +313,10 @@ int main(int argc, char **argv) {
               << std::fixed << std::setprecision(1) << "[turbo] mmap+parse: " << mmap_ms
               << " ms | total load: " << load_ms << " ms | file: " << loader.file_size() / (1024.0 * 1024.0)
               << " MB\n";
+    if (opt.gpu) {
+      std::cerr << "[turbo] device: " << cuda::get_device_info(0).name << " | weights: " << vram_mb
+                << " MB VRAM | KV cache: " << cache.size_bytes() / (1024.0 * 1024.0) << " MB\n";
+    }
     if (opt.verbose) loader.print_summary();
 
     auto on_text = [](const std::string &s) { std::cout << s << std::flush; };

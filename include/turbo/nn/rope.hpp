@@ -27,6 +27,9 @@ private:
   std::vector<float> cos_cache; // [max_seq_len, n_rot/2]
   std::vector<float> sin_cache;
 
+  // GPU copies of the tables, uploaded the first time a GPU kernel asks.
+  mutable Tensor cos_gpu_, sin_gpu_;
+
 public:
   RoPE(size_t head_dim, size_t max_seq_len = 4096, float theta_base = 10000.0f,
        const std::vector<float> &freq_factors = {}, bool neox = false, size_t n_rot = 0);
@@ -39,6 +42,12 @@ public:
   // Rotates one contiguous head vector of length head_dim at position `pos`.
   void rotate(float *v, size_t pos) const;
 
+  // cos/sin tables, [max_seq_len, n_rot/2] row-major, in `device` memory.
+  // The GPU copies are made on first use (not thread-safe).
+  const float *cos_table(Device device) const;
+  const float *sin_table(Device device) const;
+
+  size_t get_n_rot() const { return n_rot; }
   size_t get_head_dim() const { return head_dim; }
   size_t get_max_seq_len() const { return max_seq_len; }
   bool is_neox() const { return neox; }

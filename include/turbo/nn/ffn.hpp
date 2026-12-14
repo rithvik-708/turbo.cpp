@@ -30,6 +30,13 @@ public:
 
   // Feed-forward width F (rows of ws.gate / ws.up).
   size_t intermediate_size() { return gate_proj.get_out_features(); }
+
+  // Moves the three projection matrices to `device`.
+  void move_to(Device device) {
+    gate_proj.move_to(device);
+    up_proj.move_to(device);
+    down_proj.move_to(device);
+  }
 };
 
 } // namespace nn

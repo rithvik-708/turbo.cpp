@@ -1,6 +1,7 @@
 #include "turbo/tensor/tensor.hpp"
 #include "quant_math.hpp"
 #include "turbo/core/profiler.hpp"
+#include "turbo/cuda/device.hpp"
 #include "turbo/ops/ops.hpp"
 #include <algorithm>
 #include <cstddef>
@@ -89,6 +90,86 @@ template <size_t NT> struct StridedWalker {
 } // namespace
 
 // ===========================================================================
+// Storage
+// ===========================================================================
+
+Storage::Storage(size_t size_bytes, Device device)
+    : size_bytes_(size_bytes), owns_memory_(true), device_(device) {
+  if (size_bytes_ == 0) return;
+  switch (device_) {
+  case Device::CPU:
+    data_ = new uint8_t[size_bytes_];
+    break;
+  case Device::CUDA:
+    data_ = static_cast<uint8_t *>(turbo::cuda::malloc_device(size_bytes_));
+    break;
+  default:
+    throw std::runtime_error("Storage: unsupported device");
+  }
+}
+
+Storage::~Storage() {
+  if (!owns_memory_ || data_ == nullptr) return;
+  if (device_ == Device::CUDA) {
+    turbo::cuda::free_device(data_);
+  } else {
+    delete[] data_;
+  }
+}
+
+// ===========================================================================
+// Device placement
+// ===========================================================================
+
+void Tensor::require_host(const char *what) const {
+  if (device() != Device::CPU) {
+    throw std::runtime_error(std::string(what) +
+                             ": tensor is in GPU memory; copy it with .to(Device::CPU) first");
+  }
+}
+
+size_t Tensor::span_bytes() const {
+  const size_t n = numel();
+  if (n == 0) return 0;
+  // Quantized weights are always whole, dense tensors.
+  if (is_quantized(dtype_)) return row_size_bytes(dtype_, n);
+  size_t last = 0; // element offset of the view's last element
+  for (size_t i = 0; i < shape.size(); ++i) last += (shape[i] - 1) * strides[i];
+  return (last + 1) * get_type_size(dtype_);
+}
+
+Tensor Tensor::zeros(const vector<size_t> &shape, Device device) {
+  size_t n = 1;
+  for (size_t d : shape) n *= d;
+  auto st = make_shared<Storage>(n * sizeof(float), device);
+  if (device == Device::CPU) {
+    if (n) std::memset(st->data(), 0, n * sizeof(float));
+  } else {
+    turbo::cuda::memset_device(st->data(), 0, n * sizeof(float));
+  }
+  return Tensor(st, 0, shape, compute_strides(shape));
+}
+
+Tensor Tensor::to(Device device) const {
+  if (device == this->device() || is_empty()) return *this;
+  if (device == Device::MPS || this->device() == Device::MPS) {
+    throw std::runtime_error("Tensor::to: MPS is not supported");
+  }
+  // Copy the bytes this view spans into a fresh allocation; the copy keeps
+  // the same shape and strides, starting at offset 0.
+  const size_t bytes = span_bytes();
+  auto st = make_shared<Storage>(bytes, device);
+  if (device == Device::CUDA) {
+    turbo::cuda::copy_host_to_device(st->data(), memory_ptr(), bytes);
+  } else {
+    turbo::cuda::copy_device_to_host(st->data(), memory_ptr(), bytes);
+  }
+  Tensor t(st, 0, shape, strides);
+  t.dtype_ = dtype_;
+  return t;
+}
+
+// ===========================================================================
 // Constructors
 // ===========================================================================
 
@@ -152,6 +233,7 @@ bool Tensor::is_contiguous() const {
 Tensor Tensor::contiguous() const {
   if (is_contiguous())
     return *this;
+  require_host("contiguous");
   if (dtype_ != DataType::FP32) {
     throw std::runtime_error("contiguous(): only FP32 tensors can be re-laid out.");
   }
@@ -310,6 +392,8 @@ Tensor Tensor::operator+(const Tensor &other) const {
     return other;
   if (other.is_empty())
     return *this;
+  require_host("operator+");
+  other.require_host("operator+");
 
   // Fast path: identical shapes, both dense
   if (shape == other.shape && is_contiguous() && other.is_contiguous()) {
@@ -341,6 +425,7 @@ Tensor Tensor::operator+(const Tensor &other) const {
 }
 
 Tensor Tensor::operator*(float scalar) const {
+  require_host("operator*");
   Tensor src = contiguous();
   const size_t n = src.numel();
   Tensor result(vector<float>(n), shape);
@@ -396,6 +481,8 @@ Tensor Tensor::matmul(const Tensor &other) const {
   if (dtype_ != DataType::FP32 || other.dtype_ != DataType::FP32) {
     throw invalid_argument("matmul: unsupported dtype combination");
   }
+  require_host("matmul");
+  other.require_host("matmul");
 
   // ---- Generic batched strided FP32 GEMM (cache-blocked, AVX2) ----
   turbo::prof::Scope _p("matmul.fp32_generic");
@@ -487,14 +574,21 @@ Tensor Tensor::matmul(const Tensor &other) const {
 // ===========================================================================
 
 float *Tensor::data_ptr() {
+  require_host("data_ptr");
   return reinterpret_cast<float *>(storage->data()) + offset;
 }
 
 const float *Tensor::data_ptr() const {
+  require_host("data_ptr");
   return reinterpret_cast<float *>(storage->data()) + offset;
 }
 
 void *Tensor::data_ptr_raw() const {
+  require_host("data_ptr_raw");
+  return memory_ptr();
+}
+
+void *Tensor::memory_ptr() const {
   if (dtype_ == DataType::FP32 || dtype_ == DataType::INT32) {
     return reinterpret_cast<float *>(storage->data()) + offset;
   }
@@ -506,6 +600,7 @@ void *Tensor::data_ptr_raw() const {
 }
 
 float &Tensor::at(const vector<size_t> &indices) {
+  require_host("at");
   if (indices.size() != shape.size())
     throw std::invalid_argument("Rank mismatch.");
   size_t flat_index = offset;
@@ -569,6 +664,7 @@ void matmul_threaded_packed_avx2(const float *A, const float *B, float *C,
 // ===========================================================================
 
 void Tensor::print() const {
+  require_host("print");
   if (shape.size() != 2) {
     cout << "Print currently supports 2D tensors.\n";
     return;
@@ -593,6 +689,13 @@ void Tensor::copy_(const Tensor &src) {
     throw std::invalid_argument("Tensor::copy_ supports FP32 only.");
   }
   const size_t n = numel();
+  if (device() == Device::CUDA && src.device() == Device::CUDA && is_contiguous() &&
+      src.is_contiguous()) {
+    turbo::cuda::copy_device_to_device(memory_ptr(), src.memory_ptr(), n * sizeof(float));
+    return;
+  }
+  require_host("copy_");
+  src.require_host("copy_");
   float *dst = reinterpret_cast<float *>(storage->data());
   const float *s = reinterpret_cast<const float *>(src.storage->data());
   if (is_contiguous() && src.is_contiguous()) {

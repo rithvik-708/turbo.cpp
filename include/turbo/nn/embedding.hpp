@@ -27,6 +27,9 @@ public:
   // Writes the embeddings of `ids` into out [ids.size(), dim].
   void forward_into(Tensor &out, const std::vector<int> &ids) const;
 
+  // Moves the embedding table to `device`.
+  void move_to(Device device) { weight = weight.to(device); }
+
   // Dequantize the embedding vector of one token into `out[embedding_dim]`.
   void lookup_row(size_t token_id, float *out) const;
 

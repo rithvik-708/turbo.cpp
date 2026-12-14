@@ -42,6 +42,13 @@ MultiHeadAttention::MultiHeadAttention(size_t embed_dim, size_t num_heads,
   }
 }
 
+void MultiHeadAttention::move_to(Device device) {
+  q_proj.move_to(device);
+  k_proj.move_to(device);
+  v_proj.move_to(device);
+  o_proj.move_to(device);
+}
+
 WorkspaceDims MultiHeadAttention::workspace_dims() const {
   return {embed_dim, num_heads * head_dim, num_kv_heads * head_dim, 0};
 }

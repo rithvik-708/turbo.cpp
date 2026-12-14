@@ -2,18 +2,16 @@
 #include "turbo/nn/workspace.hpp"
 
 #include <stdexcept>
-#include <vector>
 
 namespace turbo {
 namespace nn {
 
-namespace {
-// A zero-filled FP32 [rows, cols] buffer; empty when cols is 0.
-Tensor alloc(size_t rows, size_t cols) {
+// A zero-filled FP32 [rows, cols] buffer on the workspace's device; empty
+// when cols is 0.
+Tensor Workspace::alloc(size_t rows, size_t cols) const {
   if (cols == 0) return Tensor();
-  return Tensor(std::vector<float>(rows * cols, 0.0f), {rows, cols});
+  return Tensor::zeros({rows, cols}, device_);
 }
-} // namespace
 
 void Workspace::reserve(size_t tokens) {
   if (tokens <= capacity_) return;

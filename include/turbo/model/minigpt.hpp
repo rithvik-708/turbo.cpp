@@ -34,6 +34,7 @@ private:
 
   // Activation buffers reused by every forward call (see nn::Workspace).
   std::unique_ptr<nn::Workspace> ws_;
+  Device device_ = Device::CPU;
 
   // Embedding -> blocks -> final norm for `ids`; the normalised hidden states
   // are left in ws_->xn(ids.size()).
@@ -58,6 +59,12 @@ public:
   size_t get_hidden_dim() const { return hidden_dim_; }
   size_t vocab_size() const { return vocab_size_; }
   size_t max_seq_len() const { return max_seq_len_; }
+
+  // Copies every weight to `device` once (the mmap'd file stays as it is).
+  // Activation buffers are then allocated there too, and a KVCache passed to
+  // forward() must be on the same device. Logits always come back on the CPU.
+  void to(Device device);
+  Device device() const { return device_; }
 
   // Logits of the LAST position only: shape [1, 1, vocab]. With a KV cache the
   // new tokens are appended at the current cache length; the caller advances

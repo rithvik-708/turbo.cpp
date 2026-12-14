@@ -57,6 +57,10 @@ public:
   // Buffer widths this layer needs from a Workspace.
   WorkspaceDims workspace_dims() const;
 
+  // Moves the four projection matrices to `device`. (The RoPE table stays on
+  // the CPU until the GPU RoPE kernel needs it.)
+  void move_to(Device device);
+
   Linear &get_q_proj() { return q_proj; }
   Linear &get_k_proj() { return k_proj; }
   Linear &get_v_proj() { return v_proj; }

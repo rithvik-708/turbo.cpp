@@ -7,12 +7,25 @@
 
 #include "ops_cpu.hpp"
 #include "turbo/core/profiler.hpp"
+#include "turbo/cuda/device.hpp"
 #include "turbo/nn/rope.hpp"
 
 #include <cstring>
 #include <initializer_list>
 #include <stdexcept>
 #include <string>
+
+#ifdef TURBO_WITH_CUDA
+#include "ops_gpu.hpp"
+// GPU_CASE(stmt) expands to `case Device::CUDA: stmt; return;` in CUDA builds
+// and to nothing otherwise, so CPU-only builds fall through to the error.
+#define GPU_CASE(...)                                                          \
+  case Device::CUDA:                                                           \
+    __VA_ARGS__;                                                               \
+    return;
+#else
+#define GPU_CASE(...)
+#endif
 
 namespace turbo::ops {
 
@@ -22,10 +35,10 @@ namespace {
   throw std::invalid_argument(std::string("ops::") + op + ": " + msg);
 }
 
-// Thrown for devices whose kernels do not exist yet.
+// Thrown for a device this build has no kernels for.
 [[noreturn]] void unsupported_device(const char *op) {
   throw std::runtime_error(std::string("ops::") + op +
-                           ": no kernel for this device yet (CPU only until Milestone 3)");
+                           ": no kernel for this device in this build (CUDA needs TURBO_CUDA=ON)");
 }
 
 // All tensors of one op call must live on the same device; returns it.
@@ -35,6 +48,10 @@ Device common_device(const char *op, std::initializer_list<const Tensor *> ts) {
     if (t->device() != d) fail(op, "tensors are on different devices");
   return d;
 }
+
+// Typed address of a tensor's first element on its own device.
+[[maybe_unused]] float *fptr(const Tensor &t) { return static_cast<float *>(t.memory_ptr()); }
+[[maybe_unused]] const uint8_t *bptr(const Tensor &t) { return static_cast<const uint8_t *>(t.memory_ptr()); }
 
 // Activations must be dense FP32 so kernels can index them as plain arrays.
 void require_f32_dense(const char *op, const char *name, const Tensor &t) {
@@ -74,6 +91,8 @@ void matmul_weight(Tensor &out, const Tensor &x, const Tensor &w) {
     cpu::matmul_weight(x.data_ptr(), M, K, static_cast<const uint8_t *>(w.data_ptr_raw()),
                        w.dtype(), row_size_bytes(w.dtype(), K), N, out.data_ptr());
     return;
+    GPU_CASE(gpu::matmul_weight(fptr(x), M, K, bptr(w), w.dtype(), row_size_bytes(w.dtype(), K),
+                                N, fptr(out)))
   default:
     unsupported_device(op);
   }
@@ -91,6 +110,7 @@ void add(Tensor &out, const Tensor &a, const Tensor &b) {
   case Device::CPU:
     cpu::add(out.data_ptr(), a.data_ptr(), b.data_ptr(), a.numel());
     return;
+    GPU_CASE(gpu::add(fptr(out), fptr(a), fptr(b), a.numel()))
   default:
     unsupported_device(op);
   }
@@ -107,6 +127,7 @@ void add_bias(Tensor &out, const Tensor &bias) {
   case Device::CPU:
     cpu::add_bias(out.data_ptr(), bias.data_ptr(), out.numel() / n, n);
     return;
+    GPU_CASE(gpu::add_bias(fptr(out), fptr(bias), out.numel() / n, n))
   default:
     unsupported_device(op);
   }
@@ -127,6 +148,7 @@ void rms_norm(Tensor &out, const Tensor &x, const Tensor &weight, float eps) {
   case Device::CPU:
     cpu::rms_norm(out.data_ptr(), x.data_ptr(), weight.data_ptr(), x.numel() / dim, dim, eps);
     return;
+    GPU_CASE(gpu::rms_norm(fptr(out), fptr(x), fptr(weight), x.numel() / dim, dim, eps))
   default:
     unsupported_device(op);
   }
@@ -144,6 +166,7 @@ void swiglu(Tensor &out, const Tensor &gate, const Tensor &up) {
   case Device::CPU:
     cpu::swiglu(out.data_ptr(), gate.data_ptr(), up.data_ptr(), gate.numel());
     return;
+    GPU_CASE(gpu::swiglu(fptr(out), fptr(gate), fptr(up), gate.numel()))
   default:
     unsupported_device(op);
   }
@@ -171,6 +194,18 @@ void embedding(Tensor &out, const Tensor &table, const std::vector<int> &ids) {
       cpu::embedding_row(table, static_cast<size_t>(ids[i]), o + i * dim);
     return;
   }
+#ifdef TURBO_WITH_CUDA
+  case Device::CUDA: {
+    // GGUF rows: quantized rows of `dim`, or FP32 rows `strides[1]` floats apart.
+    size_t row_bytes = row_size_bytes(table.dtype(), dim);
+    if (table.dtype() == DataType::FP32) {
+      if (table.get_strides()[0] != 1) fail(op, "GPU tables must store each token's vector contiguously");
+      row_bytes = table.get_strides()[1] * sizeof(float);
+    }
+    gpu::embedding(fptr(out), bptr(table), table.dtype(), row_bytes, dim, ids.data(), ids.size());
+    return;
+  }
+#endif
   default:
     unsupported_device(op);
   }
@@ -187,6 +222,17 @@ void rope(Tensor &x, size_t n_heads, size_t pos0, const nn::RoPE &table) {
   case Device::CPU:
     cpu::rope(x.data_ptr(), x.numel() / row, n_heads, head_dim, pos0, table);
     return;
+#ifdef TURBO_WITH_CUDA
+  case Device::CUDA: {
+    // Kernels cannot throw, so check the table bound here (CPU: rotate() does).
+    const size_t rows = x.numel() / row;
+    if (pos0 + rows > table.get_max_seq_len())
+      throw std::out_of_range("Sequence position exceeds RoPE cache size (increase context size).");
+    gpu::rope(fptr(x), rows, n_heads, head_dim, table.get_n_rot(), table.is_neox(), pos0,
+              table.cos_table(Device::CUDA), table.sin_table(Device::CUDA));
+    return;
+  }
+#endif
   default:
     unsupported_device(op);
   }
@@ -205,6 +251,10 @@ void kv_store(Tensor &cache, const Tensor &src, size_t start) {
   switch (common_device(op, {&cache, &src})) {
   case Device::CPU:
     std::memcpy(cache.data_ptr() + start * row, src.data_ptr(), rows * row * sizeof(float));
+    return;
+  case Device::CUDA:
+    turbo::cuda::copy_device_to_device(fptr(cache) + start * row, fptr(src),
+                                       rows * row * sizeof(float));
     return;
   default:
     unsupported_device(op);
@@ -232,6 +282,8 @@ void attention(Tensor &out, const Tensor &q, const Tensor &keys, const Tensor &v
     cpu::attention(out.data_ptr(), q.data_ptr(), keys.data_ptr(), vals.data_ptr(),
                    q.numel() / q_row, kv_len, q_pos0, key_pos0, p);
     return;
+    GPU_CASE(gpu::attention(fptr(out), fptr(q), fptr(keys), fptr(vals), q.numel() / q_row, kv_len,
+                            q_pos0, key_pos0, p))
   default:
     unsupported_device(op);
   }

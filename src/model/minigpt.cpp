@@ -72,6 +72,23 @@ MiniGPT::MiniGPT(GGUFLoader &loader, size_t n_ctx, bool verbose)
   }
 }
 
+void MiniGPT::to(Device device) {
+  if (device == device_) return;
+  // A tied lm_head reuses token_embd.weight; keep it shared on the new device
+  // instead of uploading the (large) table twice.
+  const bool tied = lm_head.get_weight().memory_ptr() == tok_emb.get_weight().memory_ptr();
+  tok_emb.move_to(device);
+  for (auto &b : blocks) b.move_to(device);
+  norm.move_to(device);
+  if (tied) {
+    lm_head.get_weight() = tok_emb.get_weight();
+  } else {
+    lm_head.move_to(device);
+  }
+  device_ = device;
+  ws_.reset(); // recreated on the new device by the next forward call
+}
+
 std::vector<int> MiniGPT::tensor_to_ids(const Tensor &token_ids) {
   if (token_ids.rank() != 1) {
     throw std::invalid_argument("MiniGPT expects a 1D tensor of token IDs.");
@@ -91,7 +108,10 @@ void MiniGPT::run_layers(const std::vector<int> &ids, KVCache *kv_cache) {
   if (T == 0) throw std::invalid_argument("MiniGPT: empty token sequence");
   if (!ws_) {
     if (blocks.empty()) throw std::runtime_error("MiniGPT: model has no layers");
-    ws_ = std::make_unique<nn::Workspace>(blocks.front().workspace_dims());
+    ws_ = std::make_unique<nn::Workspace>(blocks.front().workspace_dims(), device_);
+  }
+  if (kv_cache && kv_cache->device() != device_) {
+    throw std::invalid_argument("MiniGPT: the KV cache must be on the model's device");
   }
   ws_->reserve(T); // allocates only the first time a chunk this large is seen
 
@@ -108,11 +128,9 @@ void MiniGPT::run_layers(const std::vector<int> &ids, KVCache *kv_cache) {
 Tensor MiniGPT::project_logits(const Tensor &rows, std::vector<size_t> out_shape) {
   // Logits are returned to the caller, so they get their own buffer rather
   // than a workspace one that the next forward call would overwrite.
-  size_t n = 1;
-  for (size_t d : out_shape) n *= d;
-  Tensor logits(std::vector<float>(n), std::move(out_shape));
+  Tensor logits = Tensor::zeros(out_shape, device_);
   lm_head.forward_into(logits, rows);
-  return logits;
+  return logits.to(Device::CPU); // the sampler runs on the CPU
 }
 
 Tensor MiniGPT::forward(const Tensor &token_ids, KVCache *kv_cache) {

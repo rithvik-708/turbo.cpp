@@ -28,6 +28,9 @@ public:
     // Normalises `input` into a caller-provided buffer (may alias input).
     void forward_into(Tensor& out, const Tensor& input) const;
 
+    // Moves the gain vector to `device`.
+    void move_to(Device device) { weight = weight.to(device); }
+
     // Getter for weight initialization/loading
     Tensor& get_weight() { return weight; }
     float get_epsilon() const { return epsilon; }

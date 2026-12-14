@@ -37,6 +37,31 @@ int device_count();
 // Queries the properties of one GPU. Throws on failure.
 DeviceInfo get_device_info(int device = 0);
 
+// ---- Device memory ---------------------------------------------------------
+// Thin wrappers over the CUDA runtime so plain C++ code (Storage, Tensor) can
+// manage GPU memory without including CUDA headers. All copies here are
+// synchronous: they return once the bytes have arrived. In a build without
+// CUDA (TURBO_CUDA=OFF) every function below throws std::runtime_error.
+
+// Allocates `bytes` of GPU memory (nullptr for 0 bytes). Throws on failure,
+// e.g. when the GPU is out of memory.
+void *malloc_device(size_t bytes);
+
+// Frees memory from malloc_device. Never throws (it runs in destructors).
+void free_device(void *ptr) noexcept;
+
+void copy_host_to_device(void *dst, const void *src, size_t bytes);
+void copy_device_to_host(void *dst, const void *src, size_t bytes);
+void copy_device_to_device(void *dst, const void *src, size_t bytes);
+
+// Sets `bytes` bytes of GPU memory to `value`.
+void memset_device(void *ptr, int value, size_t bytes);
+
+// Free and total memory on the current GPU, in bytes.
+void memory_info(size_t &free_bytes, size_t &total_bytes);
+
+// ---- Kernels ------------------------------------------------------------------
+
 // Copies n floats from src to dst (both on the GPU), one thread per element.
 // The simplest correct kernel; kept as a baseline to compare against.
 void copy_f32_scalar(float *dst, const float *src, size_t n, int threads_per_block = 256);

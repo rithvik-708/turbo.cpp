@@ -31,6 +31,9 @@ public:
   // caller-provided buffer. Used by the model's allocation-free forward pass.
   void forward_into(Tensor &out, const Tensor &input);
 
+  // Moves this layer's weights to `device` (a one-time copy at load).
+  void move_to(Device device);
+
   // Getters for testing and model loading
   Tensor &get_weight() { return weight; }
   Tensor &get_bias() { return bias; }

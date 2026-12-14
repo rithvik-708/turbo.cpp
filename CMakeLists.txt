@@ -70,7 +70,9 @@ target_include_directories(tensor_lib PUBLIC include)
 if(TURBO_CUDA)
   target_sources(tensor_lib PRIVATE
     src/cuda/device.cu
+    src/cuda/memory.cu
     src/cuda/copy.cu
+    src/ops/ops_gpu.cu
   )
   target_link_libraries(tensor_lib PUBLIC CUDA::cudart)
   # Lets C++ code write #ifdef TURBO_WITH_CUDA around GPU-only paths.
@@ -79,6 +81,9 @@ if(TURBO_CUDA)
   # -Xcompiler passes the warning flags on to the host compiler.
   target_compile_options(tensor_lib PUBLIC
     "$<$<COMPILE_LANGUAGE:CUDA>:-lineinfo;-Xcompiler=-Wall,-Wextra>")
+else()
+  # CPU-only build: turbo::cuda functions exist but report "no GPU".
+  target_sources(tensor_lib PRIVATE src/cuda/no_cuda.cpp)
 endif()
 if(MINGW)
   # Link libgomp statically along with the rest of the runtime (see below).
@@ -125,6 +130,8 @@ target_link_libraries(benchmark_quant PRIVATE tensor_lib)
 if(TURBO_CUDA)
   add_executable(benchmark_bandwidth benchmarks/benchmark_bandwidth.cu)
   target_link_libraries(benchmark_bandwidth PRIVATE tensor_lib)
+  add_executable(benchmark_matvec benchmarks/benchmark_matvec.cu)
+  target_link_libraries(benchmark_matvec PRIVATE tensor_lib)
 endif()
 
 # ---------------------------------------------------------------------------

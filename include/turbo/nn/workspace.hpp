@@ -27,13 +27,16 @@ struct WorkspaceDims {
 
 class Workspace {
 public:
-  explicit Workspace(const WorkspaceDims &dims) : dims_(dims) {}
+  // Buffers are allocated on `device` (the model's device).
+  explicit Workspace(const WorkspaceDims &dims, Device device = Device::CPU)
+      : dims_(dims), device_(device) {}
 
   // Makes room for `tokens` rows. Grows (reallocates) only when `tokens`
   // exceeds every earlier request, so steady-state decode never allocates.
   void reserve(size_t tokens);
   size_t capacity() const { return capacity_; }
   const WorkspaceDims &dims() const { return dims_; }
+  Device device() const { return device_; }
 
   // Views of the first T rows of each buffer (no copy). T <= capacity().
   Tensor x(size_t T) const { return rows(x_, T); }     // residual stream [T, D]
@@ -48,8 +51,10 @@ public:
 
 private:
   static Tensor rows(const Tensor &buf, size_t T);
+  Tensor alloc(size_t rows, size_t cols) const;
 
   WorkspaceDims dims_;
+  Device device_ = Device::CPU;
   size_t capacity_ = 0;
   Tensor x_, xn_, out_, q_, k_, v_, ctx_, gate_, up_;
 };

@@ -79,3 +79,286 @@ TEST(Cuda, ErrorsBecomeExceptions) {
   EXPECT_THROW(TURBO_CUDA_CHECK(cudaMemcpy(bogus, bogus + 1, 4, cudaMemcpyDeviceToDevice)),
                std::runtime_error);
 }
+
+// ===========================================================================
+// Milestone 2: tensors and buffers in GPU memory
+// ===========================================================================
+
+#include "../src/tensor/quant_math.hpp"
+#include "turbo/core/kv_cache.hpp"
+#include "turbo/nn/rope.hpp"
+#include "turbo/nn/workspace.hpp"
+#include "turbo/ops/ops.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <random>
+
+using namespace turbo;
+
+namespace {
+
+std::vector<float> random_floats(size_t n, unsigned seed, float scale = 1.0f) {
+  std::mt19937 rng(seed);
+  std::normal_distribution<float> nd(0.0f, scale);
+  std::vector<float> v(n);
+  for (auto &x : v) x = nd(rng);
+  return v;
+}
+
+// `rows` rows of K random-but-valid weights in format t (sane fp16 scales).
+std::vector<uint8_t> random_weights(DataType t, size_t rows, size_t K, unsigned seed) {
+  std::mt19937 rng(seed);
+  std::vector<uint8_t> buf(row_size_bytes(t, K) * rows);
+  std::uniform_int_distribution<int> byte(0, 255);
+  for (auto &b : buf) b = static_cast<uint8_t>(byte(rng));
+  std::uniform_real_distribution<float> scale(0.001f, 0.05f);
+  if (t == DataType::FP32) {
+    auto *f = reinterpret_cast<float *>(buf.data());
+    for (size_t i = 0; i < rows * K; ++i) f[i] = scale(rng) * (byte(rng) - 128);
+    return buf;
+  }
+  if (t == DataType::FP16) {
+    auto *h = reinterpret_cast<uint16_t *>(buf.data());
+    for (size_t i = 0; i < rows * K; ++i) h[i] = turbo::convert_f32_to_f16(scale(rng) * (byte(rng) - 128));
+    return buf;
+  }
+  const size_t nblocks = rows * K / get_block_size(t);
+  for (size_t i = 0; i < nblocks; ++i) {
+    switch (t) {
+    case DataType::Q8_0: reinterpret_cast<turbo::block_q8_0 *>(buf.data())[i].d = turbo::convert_f32_to_f16(scale(rng)); break;
+    case DataType::Q4_0: reinterpret_cast<turbo::block_q4_0 *>(buf.data())[i].d = turbo::convert_f32_to_f16(scale(rng)); break;
+    case DataType::Q4_K: {
+      auto &b = reinterpret_cast<turbo::block_q4_K *>(buf.data())[i];
+      b.d = turbo::convert_f32_to_f16(scale(rng));
+      b.dmin = turbo::convert_f32_to_f16(scale(rng));
+      break;
+    }
+    case DataType::Q6_K: {
+      auto &b = reinterpret_cast<turbo::block_q6_K *>(buf.data())[i];
+      b.d = turbo::convert_f32_to_f16(scale(rng));
+      for (auto &s : b.scales) s = static_cast<int8_t>(byte(rng) % 128 - 64);
+      break;
+    }
+    default: break;
+    }
+  }
+  return buf;
+}
+
+// A GGUF-style weight tensor: logical [K, N], memory = N rows of K.
+Tensor weight_tensor(std::vector<uint8_t> &bytes, DataType t, size_t K, size_t N) {
+  if (t == DataType::FP32) return Tensor({K, N}, {1, K}, t, bytes.data());
+  return Tensor({K, N}, t, bytes.data());
+}
+
+std::vector<float> host(const Tensor &t) {
+  Tensor h = t.to(Device::CPU);
+  return std::vector<float>(h.data_ptr(), h.data_ptr() + h.numel());
+}
+
+// Element-wise |a - b| <= atol + rtol * |b|.
+void expect_close(const std::vector<float> &a, const std::vector<float> &b, double atol,
+                  double rtol, const char *what) {
+  ASSERT_EQ(a.size(), b.size()) << what;
+  for (size_t i = 0; i < a.size(); ++i)
+    ASSERT_NEAR(a[i], b[i], atol + rtol * std::fabs(b[i])) << what << " at " << i;
+}
+
+} // namespace
+
+TEST(CudaTensor, Fp32RoundTripIsExact) {
+  SKIP_WITHOUT_GPU();
+  const auto v = random_floats(1000, 1);
+  Tensor cpu(v, {10, 100});
+  Tensor gpu = cpu.to(Device::CUDA);
+  EXPECT_EQ(gpu.device(), Device::CUDA);
+  EXPECT_EQ(gpu.get_shape(), cpu.get_shape());
+  EXPECT_EQ(gpu.slice(0, 2, 5).device(), Device::CUDA); // views keep the device
+  EXPECT_THROW(gpu.data_ptr(), std::runtime_error);     // no CPU reads of GPU memory
+  EXPECT_THROW(gpu.at({0, 0}), std::runtime_error);
+  EXPECT_EQ(host(gpu), v);
+}
+
+TEST(CudaTensor, QuantizedBytesSurviveRoundTrip) {
+  SKIP_WITHOUT_GPU();
+  auto bytes = random_weights(DataType::Q6_K, 3, 512, 2);
+  Tensor w({512, 3}, DataType::Q6_K, bytes.data());
+  Tensor back = w.to(Device::CUDA).to(Device::CPU);
+  EXPECT_EQ(back.dtype(), DataType::Q6_K);
+  EXPECT_EQ(std::memcmp(back.data_ptr_raw(), bytes.data(), bytes.size()), 0);
+}
+
+TEST(CudaTensor, StridedViewRoundTrip) {
+  SKIP_WITHOUT_GPU();
+  const auto v = random_floats(6 * 4, 3);
+  Tensor t = Tensor(v, {6, 4}).transpose(); // [4, 6], strides {1, 4}
+  Tensor back = t.to(Device::CUDA).to(Device::CPU);
+  for (size_t i = 0; i < 4; ++i)
+    for (size_t j = 0; j < 6; ++j) EXPECT_EQ(back.at({i, j}), t.at({i, j}));
+}
+
+TEST(CudaTensor, ZerosAndBuffersLiveOnTheGpu) {
+  SKIP_WITHOUT_GPU();
+  Tensor z = Tensor::zeros({3, 7}, Device::CUDA);
+  EXPECT_EQ(host(z), std::vector<float>(21, 0.0f));
+  KVCache cache(16, 2, 2, 8, Device::CUDA);
+  EXPECT_EQ(cache.get_k_cache(1).device(), Device::CUDA);
+  nn::Workspace ws({32, 32, 16, 64}, Device::CUDA);
+  ws.reserve(4);
+  EXPECT_EQ(ws.gate(4).device(), Device::CUDA);
+}
+
+// ===========================================================================
+// Milestones 3 and 4: every op on the GPU against the CPU
+// ===========================================================================
+
+TEST(CudaOps, ElementwiseMatchCpu) {
+  SKIP_WITHOUT_GPU();
+  const size_t n = 3 * 1000;
+  const auto a = random_floats(n, 4), b = random_floats(n, 5, 3.0f), bias = random_floats(1000, 6);
+  Tensor ca(a, {3, 1000}), cb(b, {3, 1000}), cbias(bias, {1000});
+  Tensor ga = ca.to(Device::CUDA), gb = cb.to(Device::CUDA), gbias = cbias.to(Device::CUDA);
+
+  Tensor c_out = Tensor::zeros({3, 1000}), g_out = Tensor::zeros({3, 1000}, Device::CUDA);
+  ops::add(c_out, ca, cb);
+  ops::add(g_out, ga, gb);
+  expect_close(host(g_out), host(c_out), 0, 0, "add"); // exact
+
+  ops::add_bias(c_out, cbias);
+  ops::add_bias(g_out, gbias);
+  expect_close(host(g_out), host(c_out), 0, 0, "add_bias");
+
+  ops::swiglu(c_out, cb, ca);
+  ops::swiglu(g_out, gb, ga);
+  expect_close(host(g_out), host(c_out), 1e-6, 1e-5, "swiglu");
+
+  Tensor c_w(random_floats(1000, 7), {1000});
+  ops::rms_norm(c_out, ca, c_w, 1e-5f);
+  ops::rms_norm(g_out, ga, c_w.to(Device::CUDA), 1e-5f);
+  expect_close(host(g_out), host(c_out), 1e-5, 1e-4, "rms_norm");
+}
+
+TEST(CudaOps, RopeMatchesCpuBothLayouts) {
+  SKIP_WITHOUT_GPU();
+  for (bool neox : {false, true}) {
+    nn::RoPE table(64, 128, 500000.0f, {}, neox, /*n_rot=*/48); // partial rotation too
+    const auto v = random_floats(5 * 4 * 64, 8);
+    Tensor c(v, {5, 4 * 64});
+    Tensor g = c.to(Device::CUDA);
+    ops::rope(c, 4, 17, table);
+    ops::rope(g, 4, 17, table);
+    expect_close(host(g), host(c), 1e-5, 1e-5, neox ? "rope neox" : "rope normal");
+    EXPECT_THROW(ops::rope(g, 4, 125, table), std::out_of_range); // 125 + 5 > 128
+  }
+}
+
+TEST(CudaOps, KvStoreAndAttentionMatchCpu) {
+  SKIP_WITHOUT_GPU();
+  const ops::AttentionParams p{8, 2, 64};
+  const size_t q_row = 8 * 64, kv_row = 2 * 64, max_seq = 300;
+  // A cache that already holds 290 positions, then 6 new tokens (prefill-like)
+  // and then 1 (decode-like): exercises the causal mask and GQA head sharing.
+  Tensor c_k = Tensor(random_floats(max_seq * kv_row, 9), {max_seq, 2, 64});
+  Tensor c_v = Tensor(random_floats(max_seq * kv_row, 10), {max_seq, 2, 64});
+  Tensor g_k = c_k.to(Device::CUDA), g_v = c_v.to(Device::CUDA);
+  size_t start = 290;
+  for (size_t n_q : {6, 1}) {
+    Tensor c_new(random_floats(n_q * kv_row, 11 + n_q), {n_q, kv_row});
+    ops::kv_store(c_k, c_new, start);
+    ops::kv_store(g_k, c_new.to(Device::CUDA), start);
+    Tensor c_q(random_floats(n_q * q_row, 20 + n_q), {n_q, q_row});
+    Tensor c_out = Tensor::zeros({n_q, q_row}), g_out = Tensor::zeros({n_q, q_row}, Device::CUDA);
+    ops::attention(c_out, c_q, c_k, c_v, start + n_q, start, 0, p);
+    ops::attention(g_out, c_q.to(Device::CUDA), g_k, g_v, start + n_q, start, 0, p);
+    expect_close(host(g_out), host(c_out), 1e-5, 1e-4, "attention");
+    start += n_q;
+  }
+  expect_close(host(g_k), host(c_k), 0, 0, "kv_store");
+}
+
+struct FormatCase {
+  DataType type;
+  const char *name;
+};
+
+class CudaMatmul : public ::testing::TestWithParam<FormatCase> {};
+
+// GPU matmul vs an exact double-precision reference on dequantized weights.
+// M > 1 runs the float kernel: tight tolerance. M == 1 with quantized weights
+// runs the int8 kernel, whose only extra error is rounding each activation to
+// the nearest of 255 levels per 32-value chunk; the tolerance is that bound.
+TEST_P(CudaMatmul, MatchesExactReference) {
+  SKIP_WITHOUT_GPU();
+  const DataType t = GetParam().type;
+  const size_t K = 512, N = 37;
+  auto bytes = random_weights(t, N, K, 30);
+  std::vector<float> wf(N * K);
+  for (size_t n = 0; n < N; ++n) {
+    const uint8_t *row = bytes.data() + n * row_size_bytes(t, K);
+    if (t == DataType::FP32) std::memcpy(&wf[n * K], row, K * sizeof(float));
+    else turbo::dequantize_row_any(t, row, &wf[n * K], static_cast<int>(K));
+  }
+  Tensor W = weight_tensor(bytes, t, K, N).to(Device::CUDA);
+
+  for (size_t M : {1, 5, 9}) {
+    const auto x = random_floats(M * K, 40 + M);
+    Tensor Y = Tensor::zeros({M, N}, Device::CUDA);
+    ops::matmul_weight(Y, Tensor(x, {M, K}).to(Device::CUDA), W);
+    const auto y = host(Y);
+    const bool int8 = M == 1 && is_quantized(t);
+    for (size_t m = 0; m < M; ++m)
+      for (size_t n = 0; n < N; ++n) {
+        double ref = 0, abs_sum = 0, bound = 0;
+        for (size_t k = 0; k < K; ++k) {
+          ref += double(wf[n * K + k]) * x[m * K + k];
+          abs_sum += std::fabs(double(wf[n * K + k]) * x[m * K + k]);
+        }
+        if (int8) {
+          for (size_t c = 0; c < K / 32; ++c) {
+            float amax = 0;
+            for (size_t i = 0; i < 32; ++i) amax = std::max(amax, std::fabs(x[m * K + c * 32 + i]));
+            for (size_t i = 0; i < 32; ++i) bound += std::fabs(wf[n * K + c * 32 + i]) * amax / 254.0;
+          }
+        }
+        const double tol = 1e-5 * abs_sum + 1.01 * bound + 1e-5;
+        ASSERT_NEAR(y[m * N + n], ref, tol) << GetParam().name << " M=" << M << " m=" << m << " n=" << n;
+      }
+  }
+}
+
+INSTANTIATE_TEST_SUITE_P(Formats, CudaMatmul,
+                         ::testing::Values(FormatCase{DataType::FP32, "FP32"},
+                                           FormatCase{DataType::FP16, "FP16"},
+                                           FormatCase{DataType::Q8_0, "Q8_0"},
+                                           FormatCase{DataType::Q4_0, "Q4_0"},
+                                           FormatCase{DataType::Q4_K, "Q4_K"},
+                                           FormatCase{DataType::Q6_K, "Q6_K"}),
+                         [](const auto &info) { return std::string(info.param.name); });
+
+class CudaEmbedding : public ::testing::TestWithParam<FormatCase> {};
+
+TEST_P(CudaEmbedding, GatherMatchesCpu) {
+  SKIP_WITHOUT_GPU();
+  const DataType t = GetParam().type;
+  const size_t dim = 256, vocab = 11;
+  auto bytes = random_weights(t, vocab, dim, 50);
+  Tensor table = weight_tensor(bytes, t, dim, vocab);
+  const std::vector<int> ids = {3, 0, 10, 3, 7};
+  Tensor c_out = Tensor::zeros({ids.size(), dim});
+  Tensor g_out = Tensor::zeros({ids.size(), dim}, Device::CUDA);
+  ops::embedding(c_out, table, ids);
+  ops::embedding(g_out, table.to(Device::CUDA), ids);
+  expect_close(host(g_out), host(c_out), 1e-6, 1e-6, GetParam().name);
+  EXPECT_THROW(ops::embedding(g_out, table.to(Device::CUDA), {0, 1, 2, 3, 11}), std::out_of_range);
+}
+
+INSTANTIATE_TEST_SUITE_P(Formats, CudaEmbedding,
+                         ::testing::Values(FormatCase{DataType::FP32, "FP32"},
+                                           FormatCase{DataType::FP16, "FP16"},
+                                           FormatCase{DataType::Q8_0, "Q8_0"},
+                                           FormatCase{DataType::Q4_0, "Q4_0"},
+                                           FormatCase{DataType::Q4_K, "Q4_K"},
+                                           FormatCase{DataType::Q6_K, "Q6_K"}),
+                         [](const auto &info) { return std::string(info.param.name); });
