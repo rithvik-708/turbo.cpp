@@ -35,6 +35,22 @@ RoPE::RoPE(size_t head_dim, size_t max_seq_len, float theta_base,
   }
 }
 
+namespace {
+// Uploads `host` into `gpu` once and returns the GPU address.
+const float *gpu_copy(Tensor &gpu, const std::vector<float> &host) {
+  if (gpu.is_empty()) gpu = Tensor(host, {host.size()}).to(Device::CUDA);
+  return static_cast<const float *>(gpu.memory_ptr());
+}
+} // namespace
+
+const float *RoPE::cos_table(Device device) const {
+  return device == Device::CPU ? cos_cache.data() : gpu_copy(cos_gpu_, cos_cache);
+}
+
+const float *RoPE::sin_table(Device device) const {
+  return device == Device::CPU ? sin_cache.data() : gpu_copy(sin_gpu_, sin_cache);
+}
+
 void RoPE::rotate(float *v, size_t pos) const {
   if (pos >= max_seq_len) {
     throw std::out_of_range("Sequence position exceeds RoPE cache size (increase context size).");

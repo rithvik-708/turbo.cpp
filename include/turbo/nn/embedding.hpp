@@ -1,6 +1,7 @@
 // include/turbo/nn/embedding.hpp
 #pragma once
 #include "layer.hpp"
+#include <vector>
 
 namespace turbo {
 namespace nn {
@@ -22,6 +23,12 @@ public:
 
   // forward pass takes a 1D tensor of Token IDs
   Tensor forward(const Tensor &input_ids) override;
+
+  // Writes the embeddings of `ids` into out [ids.size(), dim].
+  void forward_into(Tensor &out, const std::vector<int> &ids) const;
+
+  // Moves the embedding table to `device`.
+  void move_to(Device device) { weight = weight.to(device); }
 
   // Dequantize the embedding vector of one token into `out[embedding_dim]`.
   void lookup_row(size_t token_id, float *out) const;

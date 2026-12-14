@@ -14,9 +14,6 @@ bool arch_uses_neox_rope(const std::string &arch) {
          arch == "gemma2";
 }
 
-Tensor ids_to_tensor(const std::vector<int> &ids) {
-  return Tensor(std::vector<float>(ids.begin(), ids.end()), {ids.size()});
-}
 } // namespace
 
 MiniGPT::MiniGPT(size_t vocab_size, size_t hidden_dim, size_t num_layers,
@@ -75,30 +72,161 @@ MiniGPT::MiniGPT(GGUFLoader &loader, size_t n_ctx, bool verbose)
   }
 }
 
-Tensor MiniGPT::run_layers(const Tensor &token_ids, KVCache *kv_cache) {
-  Tensor x = tok_emb.forward(token_ids).unsqueeze(0); // [1, seq, hidden]
+void MiniGPT::place(Device emb, const std::vector<Device> &blocks_on, Device head) {
+  // A tied lm_head reuses token_embd.weight; keep it shared when both end up
+  // on the same device instead of uploading the (large) table twice.
+  const bool tied = lm_head.get_weight().memory_ptr() == tok_emb.get_weight().memory_ptr();
+  tok_emb.move_to(emb); // move_to is a no-op for parts already on the device
+  for (size_t i = 0; i < blocks.size(); ++i) blocks[i].move_to(blocks_on[i]);
+  norm.move_to(head);
+  if (tied && emb == head) {
+    lm_head.get_weight() = tok_emb.get_weight();
+  } else {
+    lm_head.move_to(head);
+  }
+  emb_dev_ = emb;
+  block_dev_ = blocks_on;
+  head_dev_ = head;
+  // Buffers are recreated on demand on the devices now in use.
+  ws_cpu_.reset();
+  ws_gpu_.reset();
+  head_ws_ = nullptr;
+  gpu_logits_ = Tensor();
+}
+
+void MiniGPT::to(Device device) {
+  place(device, std::vector<Device>(blocks.size(), device), device);
+}
+
+void MiniGPT::offload_layers(size_t n_gpu) {
+  const size_t L = blocks.size();
+  if (n_gpu >= L) return to(Device::CUDA);
+  if (n_gpu == 0) return to(Device::CPU);
+  std::vector<Device> on(L, Device::CPU);
+  for (size_t i = L - n_gpu; i < L; ++i) on[i] = Device::CUDA;
+  place(Device::CPU, on, Device::CUDA);
+}
+
+size_t MiniGPT::gpu_layers() const {
+  size_t n = 0;
+  for (size_t i = 0; i < blocks.size(); ++i) n += layer_device(i) == Device::CUDA;
+  return n;
+}
+
+KVCache MiniGPT::make_kv_cache(size_t max_seq_len, DataType gpu_kv_type) const {
+  std::vector<Device> on(blocks.size());
+  for (size_t i = 0; i < blocks.size(); ++i) on[i] = layer_device(i);
+  return KVCache(static_cast<int>(max_seq_len), static_cast<int>(num_kv_heads_),
+                 static_cast<int>(head_dim_), on, gpu_kv_type);
+}
+
+nn::Workspace &MiniGPT::workspace(Device device) {
+  auto &ws = device == Device::CUDA ? ws_gpu_ : ws_cpu_;
+  if (!ws) {
+    if (blocks.empty()) throw std::runtime_error("MiniGPT: model has no layers");
+    ws = std::make_unique<nn::Workspace>(blocks.front().workspace_dims(), device);
+  }
+  return *ws;
+}
+
+std::vector<int> MiniGPT::tensor_to_ids(const Tensor &token_ids) {
+  if (token_ids.rank() != 1) {
+    throw std::invalid_argument("MiniGPT expects a 1D tensor of token IDs.");
+  }
+  const size_t n = token_ids.get_shape()[0];
+  std::vector<int> ids(n);
+  for (size_t i = 0; i < n; ++i) {
+    const float id = token_ids.at({i});
+    if (id < 0) throw std::out_of_range("Negative token ID");
+    ids[i] = static_cast<int>(id);
+  }
+  return ids;
+}
+
+void MiniGPT::run_layers(const std::vector<int> &ids, KVCache *kv_cache) {
+  const size_t T = ids.size();
+  if (T == 0) throw std::invalid_argument("MiniGPT: empty token sequence");
+  if (kv_cache) {
+    if (kv_cache->num_layers() != static_cast<int>(blocks.size()))
+      throw std::invalid_argument("MiniGPT: the KV cache has a different number of layers");
+    for (size_t i = 0; i < blocks.size(); ++i)
+      if (kv_cache->layer_device(static_cast<int>(i)) != layer_device(i))
+        throw std::invalid_argument(
+            "MiniGPT: each KV cache layer must be on its block's device (see make_kv_cache)");
+  }
+
+  // The workspace on `device`, with room for T rows (allocates only the first
+  // time a chunk this large is seen).
+  const auto ws_on = [&](Device device) -> nn::Workspace & {
+    nn::Workspace &w = workspace(device);
+    w.reserve(T);
+    return w;
+  };
+  // Moves the residual stream to `device` if the next part lives elsewhere:
+  // one [T, hidden] copy at each CPU/GPU boundary.
+  nn::Workspace *ws = &ws_on(emb_dev_);
+  const auto follow = [&](Device device) {
+    if (device == ws->device()) return;
+    nn::Workspace &next = ws_on(device);
+    Tensor dst = next.x(T);
+    dst.copy_(ws->x(T));
+    ws = &next;
+  };
+
+  Tensor x = ws->x(T);
+  tok_emb.forward_into(x, ids);
   const size_t pos_offset = kv_cache ? static_cast<size_t>(kv_cache->get_current_seq_len()) : 0;
   for (size_t i = 0; i < blocks.size(); ++i) {
-    x = blocks[i].forward(x, pos_offset, kv_cache, static_cast<int>(i));
+    follow(layer_device(i));
+    blocks[i].forward_into(*ws, T, pos_offset, kv_cache, static_cast<int>(i));
   }
-  return norm.forward(x);
+  follow(head_dev_);
+  Tensor xn = ws->xn(T);
+  norm.forward_into(xn, ws->x(T));
+  head_ws_ = ws;
+}
+
+Tensor MiniGPT::project_logits(const Tensor &rows, std::vector<size_t> out_shape) {
+  // Logits are returned to the caller, so they get their own buffer rather
+  // than a workspace one that the next forward call would overwrite.
+  if (head_dev_ == Device::CPU) {
+    Tensor logits = Tensor::zeros(out_shape, Device::CPU);
+    lm_head.forward_into(logits, rows);
+    return logits;
+  }
+  // GPU: compute into the reusable buffer (no cudaMalloc/cudaFree per token).
+  size_t n = 1;
+  for (size_t d : out_shape) n *= d;
+  if (gpu_logits_.numel() < n) gpu_logits_ = Tensor::zeros({n}, Device::CUDA);
+  Tensor logits = gpu_logits_.slice(0, 0, n).reshape(out_shape);
+  lm_head.forward_into(logits, rows);
+  return logits;
 }
 
 Tensor MiniGPT::forward(const Tensor &token_ids, KVCache *kv_cache) {
-  Tensor x = run_layers(token_ids, kv_cache);
-  const size_t seq_len = x.get_shape()[1];
-  // Only the last position's logits are needed to sample the next token, so
-  // the (large) vocabulary projection runs on a single row.
-  Tensor last = x.slice(1, seq_len - 1, seq_len).contiguous();
-  return lm_head.forward(last);
+  return forward(tensor_to_ids(token_ids), kv_cache);
 }
 
 Tensor MiniGPT::forward(const std::vector<int> &ids, KVCache *kv_cache) {
-  return forward(ids_to_tensor(ids), kv_cache);
+  run_layers(ids, kv_cache);
+  const size_t T = ids.size();
+  // Only the last position's logits are needed to sample the next token, so
+  // the (large) vocabulary projection runs on a single row.
+  const Tensor last = head_ws_->xn(T).slice(0, T - 1, T);
+  return project_logits(last, {1, 1, lm_head.get_out_features()}).to(Device::CPU);
+}
+
+Tensor MiniGPT::forward_device(const std::vector<int> &ids, KVCache *kv_cache) {
+  run_layers(ids, kv_cache);
+  const size_t T = ids.size();
+  const Tensor last = head_ws_->xn(T).slice(0, T - 1, T);
+  return project_logits(last, {lm_head.get_out_features()});
 }
 
 Tensor MiniGPT::forward_all(const std::vector<int> &ids, KVCache *kv_cache) {
-  return lm_head.forward(run_layers(ids_to_tensor(ids), kv_cache));
+  run_layers(ids, kv_cache);
+  const size_t T = ids.size();
+  return project_logits(head_ws_->xn(T), {1, T, lm_head.get_out_features()}).to(Device::CPU);
 }
 
 } // namespace turbo

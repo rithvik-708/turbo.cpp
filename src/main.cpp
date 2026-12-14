@@ -31,6 +31,7 @@
 #include "turbo/core/generate.hpp"
 #include "turbo/core/kv_cache.hpp"
 #include "turbo/core/profiler.hpp"
+#include "turbo/cuda/device.hpp"
 #include "turbo/core/sampler.hpp"
 #include "turbo/core/tokenizer.hpp"
 #include "turbo/loader/gguf_loader.hpp"
@@ -150,6 +151,9 @@ struct Options {
   int threads = 0;
   int batch = 512;
   bool verbose = false;
+  bool gpu = false; // run the model on the CUDA GPU
+  bool kv_f32 = false; // keep the GPU KV cache in FP32 instead of FP16
+  int gpu_layers = -1;  // --gpu-layers N: offload only the last N blocks (-1: unset)
   SamplerParams sp;
 };
 
@@ -172,6 +176,10 @@ void print_usage(const char *argv0) {
       << "      --repeat-penalty <f>  repetition penalty, 1 = off (default 1.1)\n"
       << "      --repeat-last-n <int> window for the repetition penalty (default 64)\n"
       << "      --seed <uint64>       RNG seed (default: random)\n"
+      << "      --gpu                 run on the NVIDIA GPU (needs a TURBO_CUDA=ON build)\n"
+      << "  -ngl, --gpu-layers <int>  run only the last N layers (+ output head) on the GPU,\n"
+      << "                            the rest on the CPU: for models larger than VRAM\n"
+      << "      --kv-f32              GPU layers keep an FP32 KV cache (default FP16: half the memory)\n"
       << "      --verbose             print model/loader details\n"
       << "  -h, --help                show this help\n\n"
       << "Examples:\n"
@@ -204,6 +212,9 @@ bool parse_args(const std::vector<std::string> &argv, Options &o) {
     else if (a == "--repeat-last-n") o.sp.repeat_last_n = std::stoi(need(i));
     else if (a == "--seed") o.sp.seed = std::stoull(need(i));
     else if (a == "--verbose") o.verbose = true;
+    else if (a == "--gpu") o.gpu = true;
+    else if (a == "--kv-f32") o.kv_f32 = true;
+    else if (a == "-ngl" || a == "--gpu-layers") o.gpu_layers = std::stoi(need(i));
     else if (o.model.empty() && !a.empty() && a[0] != '-') o.model = a; // legacy: positional model path
     else throw std::invalid_argument("unknown argument: " + a);
   }
@@ -278,8 +289,21 @@ int main(int argc, char **argv) {
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_load).count();
     Tokenizer tokenizer(loader);
     MiniGPT model(loader, static_cast<size_t>(opt.ctx), opt.verbose);
-    KVCache cache(opt.ctx, static_cast<int>(model.get_num_layers()),
-                  static_cast<int>(model.get_num_kv_heads()), static_cast<int>(model.get_head_dim()));
+    double vram_mb = 0.0;
+    const bool use_gpu = opt.gpu || opt.gpu_layers > 0;
+    if (use_gpu) {
+      // Copy the weights to the GPU once: all of them (--gpu) or the last N
+      // blocks and the output head (--gpu-layers N).
+      size_t free_before = 0, free_after = 0, total = 0;
+      cuda::memory_info(free_before, total);
+      if (opt.gpu_layers >= 0) model.offload_layers(static_cast<size_t>(opt.gpu_layers));
+      else model.to(Device::CUDA);
+      cuda::memory_info(free_after, total);
+      vram_mb = (free_before - free_after) / (1024.0 * 1024.0);
+    }
+    // Each layer's K/V live next to that layer's weights.
+    KVCache cache = model.make_kv_cache(static_cast<size_t>(opt.ctx),
+                                        use_gpu && !opt.kv_f32 ? DataType::FP16 : DataType::FP32);
     const double load_ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_load).count();
 
@@ -299,6 +323,13 @@ int main(int argc, char **argv) {
               << std::fixed << std::setprecision(1) << "[turbo] mmap+parse: " << mmap_ms
               << " ms | total load: " << load_ms << " ms | file: " << loader.file_size() / (1024.0 * 1024.0)
               << " MB\n";
+    if (use_gpu) {
+      std::cerr << "[turbo] device: " << cuda::get_device_info(0).name << " | layers on GPU: "
+                << model.gpu_layers() << "/" << model.get_num_layers() << " | weights: " << vram_mb
+                << " MB VRAM | KV cache: " << cache.size_bytes(Device::CUDA) / (1024.0 * 1024.0)
+                << " MB GPU (" << (cache.dtype() == DataType::FP16 ? "FP16" : "FP32") << ") + "
+                << cache.size_bytes(Device::CPU) / (1024.0 * 1024.0) << " MB CPU\n";
+    }
     if (opt.verbose) loader.print_summary();
 
     auto on_text = [](const std::string &s) { std::cout << s << std::flush; };

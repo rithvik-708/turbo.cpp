@@ -1,10 +1,10 @@
 // src/nn/embedding.cpp
 #include "turbo/nn/embedding.hpp"
-#include "../tensor/quant_math.hpp"
+#include "../ops/ops_cpu.hpp"
+#include "turbo/ops/ops.hpp"
 #include <stdexcept>
-#include "turbo/core/profiler.hpp"
-#include <cstring>
 #include <string>
+#include <vector>
 
 namespace turbo {
 namespace nn {
@@ -33,36 +33,28 @@ void Embedding::lookup_row(size_t token_id, float *out) const {
     throw std::out_of_range("Token ID " + std::to_string(token_id) +
                             " exceeds vocabulary size " + std::to_string(num_embeddings));
   }
-  const DataType t = weight.dtype();
-  if (t == DataType::FP32) {
-    const auto &st = weight.get_strides();
-    const float *base = static_cast<const float *>(weight.data_ptr_raw());
-    if (st[0] == 1) {
-      std::memcpy(out, base + token_id * st[1], embedding_dim * sizeof(float));
-    } else {
-      for (size_t d = 0; d < embedding_dim; ++d) out[d] = base[d * st[0] + token_id * st[1]];
-    }
-    return;
-  }
-  const size_t row_bytes = row_size_bytes(t, embedding_dim);
-  const uint8_t *row = static_cast<const uint8_t *>(weight.data_ptr_raw()) + token_id * row_bytes;
-  dequantize_row_any(t, row, out, static_cast<int>(embedding_dim));
+  ops::cpu::embedding_row(weight, token_id, out);
 }
 
 Tensor Embedding::forward(const Tensor &input_ids) {
   if (input_ids.rank() != 1) {
     throw std::invalid_argument("Embedding layer expects a 1D tensor of Token IDs.");
   }
-  prof::Scope _p("embedding");
+  // Token IDs arrive as floats here; the op takes integers.
   const size_t seq_len = input_ids.get_shape()[0];
-  Tensor output(std::vector<float>(seq_len * embedding_dim), {seq_len, embedding_dim});
-  float *out = output.data_ptr();
+  std::vector<int> ids(seq_len);
   for (size_t i = 0; i < seq_len; ++i) {
     const float id = input_ids.at({i});
     if (id < 0) throw std::out_of_range("Negative token ID");
-    lookup_row(static_cast<size_t>(id), out + i * embedding_dim);
+    ids[i] = static_cast<int>(id);
   }
+  Tensor output(std::vector<float>(seq_len * embedding_dim), {seq_len, embedding_dim});
+  forward_into(output, ids);
   return output;
+}
+
+void Embedding::forward_into(Tensor &out, const std::vector<int> &ids) const {
+  ops::embedding(out, weight, ids);
 }
 
 } // namespace nn

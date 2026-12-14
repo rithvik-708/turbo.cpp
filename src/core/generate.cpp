@@ -35,7 +35,8 @@ GenerationResult generate(MiniGPT &model, KVCache &cache, const Tokenizer &token
     const size_t end = std::min(prompt_tokens.size(), i + batch);
     std::vector<int> chunk(prompt_tokens.begin() + static_cast<long>(i),
                            prompt_tokens.begin() + static_cast<long>(end));
-    logits = model.forward(chunk, &cache);
+    // Logits stay on the model's output device; the sampler handles both.
+    logits = model.forward_device(chunk, &cache);
     cache.increment_seq_len(static_cast<int>(chunk.size()));
     if (interrupt && interrupt->load()) {
       res.interrupted = true;
@@ -50,9 +51,8 @@ GenerationResult generate(MiniGPT &model, KVCache &cache, const Tokenizer &token
   // ---- Decode ----
   t0 = std::chrono::steady_clock::now();
   Utf8StreamBuffer utf8;
-  const size_t vocab = logits.numel();
   for (int n = 0; n < n_predict; ++n) {
-    const int next = sampler.sample(logits.data_ptr(), vocab, history);
+    const int next = sampler.sample(logits, history);
     if (std::find(stop_tokens.begin(), stop_tokens.end(), next) != stop_tokens.end()) {
       res.stop_token = next;
       res.pending_token = next;
@@ -75,7 +75,7 @@ GenerationResult generate(MiniGPT &model, KVCache &cache, const Tokenizer &token
       break;
     }
     res.pending_token = -1;
-    logits = model.forward(std::vector<int>{next}, &cache);
+    logits = model.forward_device(std::vector<int>{next}, &cache);
     cache.increment_seq_len(1);
   }
   if (on_text) {

@@ -5,11 +5,13 @@
 //   * KV cache: prefill + incremental decode == full-sequence forward
 #include "gguf_writer.hpp"
 #include "turbo/core/kv_cache.hpp"
+#include "turbo/cuda/device.hpp"
 #include "turbo/loader/gguf_loader.hpp"
 #include "turbo/model/minigpt.hpp"
 #include "turbo/nn/linear.hpp"
 #include "../src/tensor/quant_math.hpp"
 #include <cmath>
+#include <cstring>
 #include <filesystem>
 #include <gtest/gtest.h>
 #include <memory>
@@ -336,6 +338,117 @@ TEST_P(SyntheticModel, KVCacheIncrementalDecodeMatchesFullForward) {
   }
   EXPECT_EQ(static_cast<size_t>(cache.get_current_seq_len()), kTokens.size());
 }
+
+#ifdef TURBO_WITH_CUDA
+// The same model on the GPU: the full forward pass, and prefill + cached
+// decode, must both match the naive reference with the CPU tolerances.
+TEST_P(SyntheticModel, GpuMatchesNaiveReference) {
+  if (cuda::device_count() == 0) GTEST_SKIP() << "no CUDA device";
+  const bool q8 = GetParam();
+  Cfg c;
+  RefModel m = make_model(c, 11);
+  TempFile f{temp_path(q8 ? "gpu_q8" : "gpu_f32")};
+  write_gguf(m, f.path, q8);
+  const auto ref = reference_forward(m, kTokens);
+
+  GGUFLoader loader(f.path);
+  loader.parse();
+  MiniGPT model(loader, c.ctx);
+  model.to(Device::CUDA);
+  ASSERT_EQ(model.device(), Device::CUDA);
+
+  const double tol = q8 ? 0.15 : 2e-3;
+  auto check = [&](const Tensor &logits, size_t row, size_t pos) {
+    double scale = 0;
+    for (float v : ref[pos]) scale = std::max(scale, static_cast<double>(std::fabs(v)));
+    for (size_t vv = 0; vv < c.V; ++vv)
+      ASSERT_NEAR(logits.at({0, row, vv}), ref[pos][vv], tol * std::max(1.0, scale))
+          << "pos " << pos << " vocab " << vv;
+  };
+
+  Tensor all = model.forward_all(kTokens);
+  ASSERT_EQ(all.device(), Device::CPU); // logits always come back to the CPU
+  for (size_t t = 0; t < kTokens.size(); ++t) check(all, t, t);
+
+  KVCache cpu_cache(static_cast<int>(c.ctx), static_cast<int>(model.get_num_layers()),
+                    static_cast<int>(model.get_num_kv_heads()), static_cast<int>(model.get_head_dim()));
+  EXPECT_THROW(model.forward(kTokens, &cpu_cache), std::invalid_argument); // wrong device
+
+  KVCache cache(static_cast<int>(c.ctx), static_cast<int>(model.get_num_layers()),
+                static_cast<int>(model.get_num_kv_heads()), static_cast<int>(model.get_head_dim()),
+                Device::CUDA);
+  const size_t prefill = 5;
+  Tensor logits = model.forward(std::vector<int>(kTokens.begin(), kTokens.begin() + prefill), &cache);
+  cache.increment_seq_len(static_cast<int>(prefill));
+  check(logits, 0, prefill - 1);
+  for (size_t t = prefill; t < kTokens.size(); ++t) {
+    logits = model.forward(std::vector<int>{kTokens[t]}, &cache);
+    cache.increment_seq_len(1);
+    check(logits, 0, t);
+  }
+
+  // Back on the CPU, the weights must be exactly what was loaded.
+  model.to(Device::CPU);
+  MiniGPT fresh(loader, c.ctx);
+  Tensor a = model.forward_all(kTokens), b = fresh.forward_all(kTokens);
+  ASSERT_EQ(std::memcmp(a.data_ptr(), b.data_ptr(), a.numel() * sizeof(float)), 0);
+}
+
+// Partial offload (Milestone 7): block 0 on the CPU, block 1 and the output
+// head on the GPU. The hidden state crosses devices once per pass; the KV
+// cache from make_kv_cache() follows the same split.
+TEST_P(SyntheticModel, PartialOffloadMatchesNaiveReference) {
+  if (cuda::device_count() == 0) GTEST_SKIP() << "no CUDA device";
+  const bool q8 = GetParam();
+  Cfg c;
+  RefModel m = make_model(c, 12);
+  TempFile f{temp_path(q8 ? "split_q8" : "split_f32")};
+  write_gguf(m, f.path, q8);
+  const auto ref = reference_forward(m, kTokens);
+
+  GGUFLoader loader(f.path);
+  loader.parse();
+  MiniGPT model(loader, c.ctx);
+  model.offload_layers(1);
+  ASSERT_EQ(model.gpu_layers(), 1u);
+  ASSERT_EQ(model.layer_device(0), Device::CPU);
+  ASSERT_EQ(model.layer_device(1), Device::CUDA);
+  ASSERT_EQ(model.device(), Device::CUDA); // the head is on the GPU
+
+  // FP16 GPU cache for the Q8 model (its tolerance already covers rounding).
+  const double tol = q8 ? 0.15 : 2e-3;
+  auto check = [&](const Tensor &logits, size_t row, size_t pos) {
+    double scale = 0;
+    for (float v : ref[pos]) scale = std::max(scale, static_cast<double>(std::fabs(v)));
+    for (size_t vv = 0; vv < c.V; ++vv)
+      ASSERT_NEAR(logits.at({0, row, vv}), ref[pos][vv], tol * std::max(1.0, scale))
+          << "pos " << pos << " vocab " << vv;
+  };
+
+  Tensor all = model.forward_all(kTokens);
+  for (size_t t = 0; t < kTokens.size(); ++t) check(all, t, t);
+
+  KVCache whole_gpu(static_cast<int>(c.ctx), static_cast<int>(model.get_num_layers()),
+                    static_cast<int>(model.get_num_kv_heads()), static_cast<int>(model.get_head_dim()),
+                    Device::CUDA);
+  EXPECT_THROW(model.forward(kTokens, &whole_gpu), std::invalid_argument); // layer 0 misplaced
+
+  KVCache cache = model.make_kv_cache(c.ctx, q8 ? DataType::FP16 : DataType::FP32);
+  EXPECT_EQ(cache.layer_device(0), Device::CPU);
+  EXPECT_EQ(cache.layer_device(1), Device::CUDA);
+  EXPECT_EQ(cache.get_k_cache(0).dtype(), DataType::FP32); // CPU layers stay FP32
+  EXPECT_THROW(cache.device(), std::logic_error);           // mixed cache
+  const size_t prefill = 5;
+  Tensor logits = model.forward(std::vector<int>(kTokens.begin(), kTokens.begin() + prefill), &cache);
+  cache.increment_seq_len(static_cast<int>(prefill));
+  check(logits, 0, prefill - 1);
+  for (size_t t = prefill; t < kTokens.size(); ++t) {
+    logits = model.forward(std::vector<int>{kTokens[t]}, &cache);
+    cache.increment_seq_len(1);
+    check(logits, 0, t);
+  }
+}
+#endif
 
 INSTANTIATE_TEST_SUITE_P(Weights, SyntheticModel, ::testing::Values(false, true),
                          [](const auto &info) { return info.param ? std::string("Q8_0") : std::string("FP32"); });

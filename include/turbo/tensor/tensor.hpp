@@ -63,27 +63,24 @@ enum class Device {
 
 #include "turbo/loader/gguf_common.hpp"
 
-// The physical memory layer
+// The physical memory layer: one block of bytes on one device.
 class Storage {
 private:
     uint8_t* data_ = nullptr;
     size_t size_bytes_ = 0;
     bool owns_memory_ = true; // Crucial guard flag
+    Device device_ = Device::CPU;
 
 public:
     // Default constructor for empty storage
     Storage() : data_(nullptr), size_bytes_(0), owns_memory_(false) {}
 
-    // Standard allocating constructor
-    explicit Storage(size_t size_bytes) 
-        : size_bytes_(size_bytes), owns_memory_(true) {
-        if (size_bytes_ > 0) {
-            data_ = new uint8_t[size_bytes_];
-        }
-    }
-    
-    // Backwards compatibility for vector initialization
-    explicit Storage(const std::vector<float>& d) 
+    // Allocates `size_bytes` (uninitialised) on `device`: new[] on the CPU,
+    // cudaMalloc on a GPU.
+    explicit Storage(size_t size_bytes, Device device = Device::CPU);
+
+    // Backwards compatibility for vector initialization (CPU)
+    explicit Storage(const std::vector<float>& d)
         : size_bytes_(d.size() * sizeof(float)), owns_memory_(true) {
         if (size_bytes_ > 0) {
             data_ = new uint8_t[size_bytes_];
@@ -91,24 +88,23 @@ public:
         }
     }
 
-    // NEW: Zero-Copy constructor for mmap binding
-    Storage(void* external_ptr, size_t size_bytes) 
+    // Zero-Copy constructor for mmap binding (CPU, not owned)
+    Storage(void* external_ptr, size_t size_bytes)
         : data_(static_cast<uint8_t*>(external_ptr)), size_bytes_(size_bytes), owns_memory_(false) {}
 
     // Delete copy operations to prevent dual management bugs
     Storage(const Storage&) = delete;
     Storage& operator=(const Storage&) = delete;
 
-    // Destructor: Only deletes if it explicitly owns the underlying pointer
-    ~Storage() {
-        if (owns_memory_ && data_ != nullptr) {
-            delete[] data_;
-        }
-    }
+    // Frees the memory if this Storage owns it, with the device's allocator.
+    ~Storage();
 
+    // Address of the first byte, in the device's address space: a GPU
+    // address can only be used by GPU code and cuda:: copies.
     uint8_t* data() const { return data_; }
     size_t size_bytes() const { return size_bytes_; }
     bool owns_memory() const { return owns_memory_; }
+    Device device() const { return device_; }
 };
 
 // The metadata layer
@@ -120,7 +116,6 @@ private:
   std::vector<size_t> strides;
 
   DataType dtype_ = DataType::FP32;
-  Device device_ = Device::CPU;
 
   static std::vector<size_t> compute_strides(const std::vector<size_t> &shape);
   static std::vector<size_t>
@@ -128,6 +123,12 @@ private:
                           const std::vector<size_t> &s2);
   static std::vector<size_t> unravel_index(size_t flat_index,
                                            const std::vector<size_t> &shape);
+
+  // Throws unless the data is in CPU memory. Guards every host-side access,
+  // so a stray CPU read of GPU memory fails loudly instead of crashing.
+  void require_host(const char *what) const;
+  // Bytes from the view's first element to the end of its last one.
+  size_t span_bytes() const;
 
 public:
   // Constructors
@@ -142,6 +143,11 @@ public:
   Tensor(const std::vector<size_t>& shape, const std::vector<size_t>& strides,
          DataType dtype, void* external_ptr);
 
+  // A zero-filled FP32 tensor of `shape` on `device`.
+  static Tensor zeros(const std::vector<size_t> &shape, Device device = Device::CPU);
+  // A zero-filled dense tensor of FP32 or FP16 elements (e.g. an FP16 KV cache).
+  static Tensor zeros(const std::vector<size_t> &shape, Device device, DataType dtype);
+
   // Metadata Queries
   bool is_empty() const { return storage == nullptr || storage->data() == nullptr; }
   size_t rank() const { return shape.size(); }
@@ -150,7 +156,8 @@ public:
   const std::vector<size_t> &get_strides() const { return strides; }
   size_t get_offset() const { return offset; }
   DataType dtype() const { return dtype_; }
-  Device device() const { return device_; }
+  // Where the data lives; views share their storage's device.
+  Device device() const { return storage ? storage->device() : Device::CPU; }
   bool is_contiguous() const;
   Tensor contiguous() const;
 
@@ -166,6 +173,11 @@ public:
   Tensor broadcast_to(const std::vector<size_t> &target_shape) const;
   void copy_(const Tensor& src);
 
+  // Copy of this tensor on `device` (same shape, strides and dtype). Returns
+  // *this, sharing the data, when it is already there. Raw bytes are copied,
+  // so quantized blocks keep their GGUF layout.
+  Tensor to(Device device) const;
+
   // Math Operations
   Tensor operator+(const Tensor &other) const;
   Tensor operator*(float scalar) const;
@@ -176,10 +188,14 @@ public:
   float &at(const std::vector<size_t> &indices);
   const float &at(const std::vector<size_t> &indices) const;
 
-  // Data Access
+  // Data Access (CPU only: these throw for a tensor on the GPU)
   float *data_ptr();
   const float *data_ptr() const;
   void *data_ptr_raw() const; // For quantized access
+
+  // Address of the first element on whichever device the tensor lives. For
+  // kernels and device copies; never dereference it on the CPU for a GPU tensor.
+  void *memory_ptr() const;
 
   // Utilities
   void print() const;

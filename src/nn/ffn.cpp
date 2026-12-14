@@ -1,7 +1,6 @@
 // src/nn/ffn.cpp
 #include "../../include/turbo/nn/ffn.hpp"
-#include <iostream>
-#include <cmath>
+#include "turbo/ops/ops.hpp"
 
 namespace turbo {
 namespace nn {
@@ -25,6 +24,14 @@ Tensor FeedForward::forward(const Tensor &input) {
 
   // 3. Project back to embedding dimension
   return down_proj.forward(hidden);
+}
+
+void FeedForward::forward_into(Tensor &out, Workspace &ws, size_t T) {
+  const Tensor xn = ws.xn(T);
+  Tensor gate = ws.gate(T), up = ws.up(T);
+  Linear::forward_shared(xn, {{&gate_proj, &gate}, {&up_proj, &up}});
+  ops::swiglu(gate, gate, up); // in place: gate <- SiLU(gate) * up
+  down_proj.forward_into(out, gate);
 }
 
 } // namespace nn

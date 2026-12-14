@@ -17,8 +17,13 @@ add_executable(tensor_test
   test_quant.cpp
   test_model.cpp
   test_sampler.cpp
+  test_ops.cpp
 )
 target_link_libraries(tensor_test PRIVATE tensor_lib gtest_main)
+
+if(TURBO_CUDA)
+  target_sources(tensor_test PRIVATE test_cuda.cpp)
+endif()
 
 include(GoogleTest)
 # Tests that load dummy_model.gguf resolve it relative to the source tree.

@@ -1,8 +1,7 @@
 // src/nn/rmsnorm.cpp
 #include "../../include/turbo/nn/rmsnorm.hpp"
-#include <cmath>
-#include "turbo/core/profiler.hpp"
-#include <stdexcept>
+#include "turbo/ops/ops.hpp"
+#include <vector>
 
 namespace turbo {
 namespace nn {
@@ -22,52 +21,18 @@ RMSNorm::RMSNorm(size_t hidden_size, float epsilon)
 }
 
 Tensor RMSNorm::forward(const Tensor &input_any) {
-  prof::Scope _p("rmsnorm");
   const Tensor input = input_any.contiguous();
-  auto in_shape = input.get_shape();
-  if (in_shape.empty() || in_shape.back() != hidden_size) {
-    throw std::invalid_argument("Input last dimension must match hidden_size.");
-  }
-  if (weight.dtype() != DataType::FP32) {
-    throw std::runtime_error("RMSNorm weight must be FP32! Found dtype: " + std::to_string(static_cast<int>(weight.dtype())));
-  }
-
-  size_t numel = 1;
-  for (auto d : in_shape) numel *= d;
-  std::vector<float> zeros(numel, 0.0f);
-  Tensor output(zeros, in_shape);
-
-  // Calculate total number of rows (flattening all but the last dimension)
-  size_t rows = 1;
-  for (size_t i = 0; i < in_shape.size() - 1; ++i) {
-    rows *= in_shape[i];
-  }
-
-  const float* in_ptr = input.data_ptr();
-  float* out_ptr = output.data_ptr();
-
-  // Process each row independently
-  for (size_t i = 0; i < rows; ++i) {
-    size_t row_offset = i * hidden_size;
-    
-    // 1. Calculate Sum of Squares
-    double sum_of_squares = 0.0;
-    for (size_t j = 0; j < hidden_size; ++j) {
-      const float val = in_ptr[row_offset + j];
-      sum_of_squares += static_cast<double>(val) * val;
-    }
-
-    // 2. 1 / sqrt(mean(x^2) + eps)
-    const float scale = static_cast<float>(1.0 / std::sqrt(sum_of_squares / hidden_size + epsilon));
-
-    // 3. Normalize and apply the learned gain
-    const float *w = weight.data_ptr();
-    for (size_t j = 0; j < hidden_size; ++j) {
-      out_ptr[row_offset + j] = in_ptr[row_offset + j] * scale * w[j];
-    }
-  }
-
+  Tensor output(std::vector<float>(input.numel(), 0.0f), input.get_shape());
+  forward_into(output, input);
   return output;
+}
+
+void RMSNorm::add_forward_into(Tensor &out, Tensor &x, const Tensor &delta) const {
+  ops::add_rms_norm(x, delta, out, weight, epsilon);
+}
+
+void RMSNorm::forward_into(Tensor &out, const Tensor &input) const {
+  ops::rms_norm(out, input, weight, epsilon);
 }
 
 } // namespace nn

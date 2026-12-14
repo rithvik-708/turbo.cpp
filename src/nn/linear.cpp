@@ -1,5 +1,6 @@
 // src/nn/linear.cpp
 #include "turbo/nn/linear.hpp"
+#include "turbo/ops/ops.hpp"
 #include <vector>
 
 namespace turbo {
@@ -36,6 +37,38 @@ Tensor Linear::forward(const Tensor &input) {
     output = output.reshape(out_shape);
   }
   return output;
+}
+
+void Linear::move_to(Device device) {
+  weight = weight.to(device);
+  bias = bias.to(device);
+}
+
+void Linear::forward_shared(const Tensor &input,
+                            const std::vector<std::pair<Linear *, Tensor *>> &layers) {
+  std::vector<ops::WeightProduct> products;
+  for (const auto &[layer, out] : layers) {
+    if (!ops::is_row_weight(layer->weight)) {
+      // A legacy layer in the mix: no sharing, just run each one.
+      for (const auto &[l, o] : layers) l->forward_into(*o, input);
+      return;
+    }
+    products.push_back({out, &layer->weight});
+  }
+  ops::matmul_weights(input, products);
+  for (const auto &[layer, out] : layers)
+    if (!layer->bias.is_empty()) ops::add_bias(*out, layer->bias);
+}
+
+void Linear::forward_into(Tensor &out, const Tensor &input) {
+  if (!ops::is_row_weight(weight)) {
+    // Legacy layers (Linear(in, out)) keep a plain [in, out] FP32 matrix that
+    // only the generic Tensor::matmul understands.
+    out.copy_(forward(input).reshape(out.get_shape()));
+    return;
+  }
+  ops::matmul_weight(out, input, weight);
+  if (!bias.is_empty()) ops::add_bias(out, bias);
 }
 
 } // namespace nn

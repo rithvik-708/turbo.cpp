@@ -1,6 +1,8 @@
 #include "turbo/tensor/tensor.hpp"
 #include "quant_math.hpp"
 #include "turbo/core/profiler.hpp"
+#include "turbo/cuda/device.hpp"
+#include "turbo/ops/ops.hpp"
 #include <algorithm>
 #include <cstddef>
 #include <cstdlib>
@@ -85,15 +87,96 @@ template <size_t NT> struct StridedWalker {
   }
 };
 
-bool ref_dot_enabled() {
-  static const bool enabled = [] {
-    const char *e = std::getenv("TURBO_REF_DOT");
-    return e != nullptr && e[0] != '\0' && e[0] != '0';
-  }();
-  return enabled;
+} // namespace
+
+// ===========================================================================
+// Storage
+// ===========================================================================
+
+Storage::Storage(size_t size_bytes, Device device)
+    : size_bytes_(size_bytes), owns_memory_(true), device_(device) {
+  if (size_bytes_ == 0) return;
+  switch (device_) {
+  case Device::CPU:
+    data_ = new uint8_t[size_bytes_];
+    break;
+  case Device::CUDA:
+    data_ = static_cast<uint8_t *>(turbo::cuda::malloc_device(size_bytes_));
+    break;
+  default:
+    throw std::runtime_error("Storage: unsupported device");
+  }
 }
 
-} // namespace
+Storage::~Storage() {
+  if (!owns_memory_ || data_ == nullptr) return;
+  if (device_ == Device::CUDA) {
+    turbo::cuda::free_device(data_);
+  } else {
+    delete[] data_;
+  }
+}
+
+// ===========================================================================
+// Device placement
+// ===========================================================================
+
+void Tensor::require_host(const char *what) const {
+  if (device() != Device::CPU) {
+    throw std::runtime_error(std::string(what) +
+                             ": tensor is in GPU memory; copy it with .to(Device::CPU) first");
+  }
+}
+
+size_t Tensor::span_bytes() const {
+  const size_t n = numel();
+  if (n == 0) return 0;
+  // Quantized weights are always whole, dense tensors.
+  if (is_quantized(dtype_)) return row_size_bytes(dtype_, n);
+  size_t last = 0; // element offset of the view's last element
+  for (size_t i = 0; i < shape.size(); ++i) last += (shape[i] - 1) * strides[i];
+  return (last + 1) * get_type_size(dtype_);
+}
+
+Tensor Tensor::zeros(const vector<size_t> &shape, Device device) {
+  return zeros(shape, device, DataType::FP32);
+}
+
+Tensor Tensor::zeros(const vector<size_t> &shape, Device device, DataType dtype) {
+  if (dtype != DataType::FP32 && dtype != DataType::FP16)
+    throw std::invalid_argument("Tensor::zeros: only FP32 and FP16 are supported");
+  size_t n = 1;
+  for (size_t d : shape) n *= d;
+  const size_t bytes = n * get_type_size(dtype);
+  auto st = make_shared<Storage>(bytes, device);
+  if (device == Device::CPU) {
+    if (bytes) std::memset(st->data(), 0, bytes);
+  } else {
+    turbo::cuda::memset_device(st->data(), 0, bytes);
+  }
+  Tensor t(st, 0, shape, compute_strides(shape));
+  t.dtype_ = dtype;
+  return t;
+}
+
+Tensor Tensor::to(Device device) const {
+  if (device == this->device() || is_empty()) return *this;
+  if (device == Device::MPS || this->device() == Device::MPS) {
+    throw std::runtime_error("Tensor::to: MPS is not supported");
+  }
+  // Copy the bytes this view spans into a fresh allocation; the copy keeps
+  // the same shape and strides, starting at offset 0.
+  const size_t bytes = span_bytes();
+  auto st = make_shared<Storage>(bytes, device);
+  if (device == Device::CUDA) {
+    turbo::cuda::copy_host_to_device(st->data(), memory_ptr(), bytes);
+  } else {
+    turbo::cuda::copy_device_to_host(st->data(), memory_ptr(), bytes);
+  }
+  Tensor t(st, 0, shape, strides);
+  t.dtype_ = dtype_;
+  return t;
+}
 
 // ===========================================================================
 // Constructors
@@ -159,6 +242,7 @@ bool Tensor::is_contiguous() const {
 Tensor Tensor::contiguous() const {
   if (is_contiguous())
     return *this;
+  require_host("contiguous");
   if (dtype_ != DataType::FP32) {
     throw std::runtime_error("contiguous(): only FP32 tensors can be re-laid out.");
   }
@@ -317,6 +401,8 @@ Tensor Tensor::operator+(const Tensor &other) const {
     return other;
   if (other.is_empty())
     return *this;
+  require_host("operator+");
+  other.require_host("operator+");
 
   // Fast path: identical shapes, both dense
   if (shape == other.shape && is_contiguous() && other.is_contiguous()) {
@@ -348,6 +434,7 @@ Tensor Tensor::operator+(const Tensor &other) const {
 }
 
 Tensor Tensor::operator*(float scalar) const {
+  require_host("operator*");
   Tensor src = contiguous();
   const size_t n = src.numel();
   Tensor result(vector<float>(n), shape);
@@ -380,72 +467,6 @@ static void pack_block_B(const float *B, float *packed_B, size_t k0, size_t j0,
       packed_B[idx++] = B[k * stride_B + j * inner_stride_B];
 }
 
-// Y[M, N] = X[M, K] · Wᵀ where W is stored as N rows of K elements (GGUF layout)
-// in any row-addressable format. Weights are consumed straight from their
-// (mmap'd) storage one block at a time; only the small activation matrix is
-// (re-)quantized, once per call.
-static void weight_rows_gemm(const float *X, size_t M, size_t K, const uint8_t *W,
-                             DataType wtype, size_t row_bytes, size_t N, float *Y) {
-  using namespace turbo;
-  const int Ki = static_cast<int>(K);
-
-  if (wtype == DataType::FP32 || wtype == DataType::FP16 || ref_dot_enabled()) {
-    // FP32/FP16 weights, or the scalar reference path (TURBO_REF_DOT=1):
-    // dequantize one weight row at a time into a per-thread buffer and use an
-    // exact fp32 dot product. Independent of activation quantization.
-    const bool is_f32 = wtype == DataType::FP32;
-    const bool is_f16 = wtype == DataType::FP16;
-#pragma omp parallel
-    {
-      std::vector<float> wbuf(is_f32 || is_f16 ? 0 : K);
-#pragma omp for schedule(dynamic, 16)
-      for (size_t n = 0; n < N; ++n) {
-        const uint8_t *w_row = W + n * row_bytes;
-        if (is_f32) {
-          const float *wf = reinterpret_cast<const float *>(w_row);
-          for (size_t m = 0; m < M; ++m)
-            Y[m * N + n] = vec_dot_f32(Ki, X + m * K, wf);
-        } else if (is_f16) {
-          for (size_t m = 0; m < M; ++m)
-            Y[m * N + n] = vec_dot_f16_f32(Ki, w_row, X + m * K);
-        } else {
-          dequantize_row_any(wtype, w_row, wbuf.data(), Ki);
-          for (size_t m = 0; m < M; ++m)
-            Y[m * N + n] = vec_dot_f32(Ki, X + m * K, wbuf.data());
-        }
-      }
-    }
-    return;
-  }
-
-  const QuantTraits *tr = get_quant_traits(wtype);
-  if (!tr)
-    throw std::runtime_error("matmul: unsupported weight dtype");
-  const size_t act_row_bytes = row_size_bytes(tr->act_type, K);
-  std::vector<uint8_t> xq(M * act_row_bytes);
-
-#pragma omp parallel for schedule(static) if (M > 1)
-  for (size_t m = 0; m < M; ++m)
-    tr->quantize(X + m * K, xq.data() + m * act_row_bytes, Ki);
-
-  const vec_dot_fn dot = tr->dot;
-  // Work unit = a chunk of NB weight rows (dynamic scheduling balances P/E
-  // cores). Within a chunk the activation row stays in L1 while it is dotted
-  // against all NB weight rows, which stay in L2 across the M loop.
-  constexpr size_t NB = 16;
-  const size_t n_chunks = (N + NB - 1) / NB;
-#pragma omp parallel for schedule(dynamic, 1)
-  for (size_t c = 0; c < n_chunks; ++c) {
-    const size_t n0 = c * NB, n1 = std::min(N, n0 + NB);
-    for (size_t m = 0; m < M; ++m) {
-      const uint8_t *x_row = xq.data() + m * act_row_bytes;
-      float *y_row = Y + m * N;
-      for (size_t n = n0; n < n1; ++n)
-        y_row[n] = dot(Ki, W + n * row_bytes, x_row);
-    }
-  }
-}
-
 Tensor Tensor::matmul(const Tensor &other) const {
   if (this->shape.size() < 2 || other.shape.size() < 2) {
     throw invalid_argument("matmul requires at least 2D tensors");
@@ -454,42 +475,23 @@ Tensor Tensor::matmul(const Tensor &other) const {
 
   // ---- Weight-row path: other is a 2-D weight [K, N] whose memory is N rows
   //      of K elements (all quantized types, and GGUF FP32/FP16 weights). ----
-  const bool rows_layout =
-      other.shape.size() == 2 &&
-      (is_quantized(other.dtype_) || other.dtype_ == DataType::FP16 ||
-       (other.dtype_ == DataType::FP32 && other.strides[0] == 1 &&
-        other.strides[1] == other.shape[0] && other.shape[1] > 1));
-  if (dtype_ == DataType::FP32 && rows_layout) {
-    turbo::prof::Scope _p("matmul.weights");
-    const size_t K = shape[rank - 1];
-    const size_t W_K = other.shape[0];
+  if (dtype_ == DataType::FP32 && turbo::ops::is_row_weight(other)) {
     const size_t W_N = other.shape[1];
-    if (K != W_K) {
-      throw invalid_argument("matmul: inner dimensions must match (got " +
-                             std::to_string(K) + " vs " + std::to_string(W_K) + ")");
-    }
-    if (K % get_block_size(other.dtype_) != 0) {
-      throw invalid_argument("matmul: K not divisible by weight block size");
-    }
-    size_t M = 1;
-    for (size_t i = 0; i < rank - 1; ++i)
-      M *= shape[i];
-
-    Tensor X = contiguous();
     std::vector<size_t> result_shape(shape.begin(), shape.end() - 1);
     result_shape.push_back(W_N);
+    size_t M = 1;
+    for (size_t i = 0; i + 1 < rank; ++i)
+      M *= shape[i];
     Tensor result(std::vector<float>(M * W_N), result_shape);
-
-    const size_t elem_bytes = other.dtype_ == DataType::FP32 ? 4 : (other.dtype_ == DataType::FP16 ? 2 : 0);
-    const uint8_t *W = other.storage->data() + other.offset * elem_bytes;
-    weight_rows_gemm(X.data_ptr(), M, K, W, other.dtype_, row_size_bytes(other.dtype_, K),
-                     W_N, result.data_ptr());
+    turbo::ops::matmul_weight(result, contiguous(), other);
     return result;
   }
 
   if (dtype_ != DataType::FP32 || other.dtype_ != DataType::FP32) {
     throw invalid_argument("matmul: unsupported dtype combination");
   }
+  require_host("matmul");
+  other.require_host("matmul");
 
   // ---- Generic batched strided FP32 GEMM (cache-blocked, AVX2) ----
   turbo::prof::Scope _p("matmul.fp32_generic");
@@ -581,14 +583,21 @@ Tensor Tensor::matmul(const Tensor &other) const {
 // ===========================================================================
 
 float *Tensor::data_ptr() {
+  require_host("data_ptr");
   return reinterpret_cast<float *>(storage->data()) + offset;
 }
 
 const float *Tensor::data_ptr() const {
+  require_host("data_ptr");
   return reinterpret_cast<float *>(storage->data()) + offset;
 }
 
 void *Tensor::data_ptr_raw() const {
+  require_host("data_ptr_raw");
+  return memory_ptr();
+}
+
+void *Tensor::memory_ptr() const {
   if (dtype_ == DataType::FP32 || dtype_ == DataType::INT32) {
     return reinterpret_cast<float *>(storage->data()) + offset;
   }
@@ -600,6 +609,7 @@ void *Tensor::data_ptr_raw() const {
 }
 
 float &Tensor::at(const vector<size_t> &indices) {
+  require_host("at");
   if (indices.size() != shape.size())
     throw std::invalid_argument("Rank mismatch.");
   size_t flat_index = offset;
@@ -663,6 +673,7 @@ void matmul_threaded_packed_avx2(const float *A, const float *B, float *C,
 // ===========================================================================
 
 void Tensor::print() const {
+  require_host("print");
   if (shape.size() != 2) {
     cout << "Print currently supports 2D tensors.\n";
     return;
@@ -687,6 +698,25 @@ void Tensor::copy_(const Tensor &src) {
     throw std::invalid_argument("Tensor::copy_ supports FP32 only.");
   }
   const size_t n = numel();
+  if (device() == Device::CUDA && src.device() == Device::CUDA && is_contiguous() &&
+      src.is_contiguous()) {
+    turbo::cuda::copy_device_to_device(memory_ptr(), src.memory_ptr(), n * sizeof(float));
+    return;
+  }
+  // Dense copies across devices (e.g. the hidden state crossing from the CPU
+  // layers to the GPU layers in a partially offloaded model).
+  if (device() != src.device() && is_contiguous() && src.is_contiguous()) {
+    if (src.device() == Device::CPU && device() == Device::CUDA) {
+      turbo::cuda::copy_host_to_device(memory_ptr(), src.memory_ptr(), n * sizeof(float));
+      return;
+    }
+    if (src.device() == Device::CUDA && device() == Device::CPU) {
+      turbo::cuda::copy_device_to_host(memory_ptr(), src.memory_ptr(), n * sizeof(float));
+      return;
+    }
+  }
+  require_host("copy_");
+  src.require_host("copy_");
   float *dst = reinterpret_cast<float *>(storage->data());
   const float *s = reinterpret_cast<const float *>(src.storage->data());
   if (is_contiguous() && src.is_contiguous()) {
